@@ -26,10 +26,11 @@ LOG_MODULE_REGISTER(host_console_ws, LOG_LEVEL_INF);
 #include "http.h"
 
 /*
- * Receive buffer size.
- * May not be much benefit to being larger than UART_TX_BUF_SIZE
+ * Receive buffer size. There may not be much benefit to being larger than
+ * UART_TX_BUF_SIZE for console input, but it is also the largest control
+ * frame payload, so a ping is received whole and echoed as a single pong.
  */
-#define WS_RX_BUF_SIZE 32
+#define WS_RX_BUF_SIZE 125
 
 /*
  * How long a send to a client may take: as long as a send() on the raw TCP
@@ -117,6 +118,7 @@ static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool b
 	uint32_t message_type = 0;
 	uint64_t remaining;
 
+again:
 	ret = websocket_recv_msg(ws->fds[0].fd, buf, size,
 				&message_type, &remaining, block ? SYS_FOREVER_MS : 0);
 	if (ret < 0) {
@@ -130,11 +132,20 @@ static ssize_t ws_recv(struct host_websocket *ws, void *buf, size_t size, bool b
 		LOG_DBG("Websocket client closed connection");
 		ws_end_client_connection(ws);
 		return 0;
+	} else if (message_type & WEBSOCKET_FLAG_PING) {
+		/*
+		 * Echo the received payload back as a PONG. The lock keeps it
+		 * out from between the sender's frames, and the short wait is
+		 * for a client that has stopped reading, which holds the
+		 * sender up the same way.
+		 */
+		websocket_send_msg(ws->fds[0].fd, ret > 0 ? buf : NULL, ret,
+				   WEBSOCKET_OPCODE_PONG, false, true, 1000);
+		goto again;
+	} else if (message_type & WEBSOCKET_FLAG_PONG) {
+		/* An unsolicited pong is allowed, and is not console input */
+		goto again;
 	}
-
-	/* Nor is what a PING or PONG frame carries */
-	if (message_type & (WEBSOCKET_FLAG_PING | WEBSOCKET_FLAG_PONG))
-		return -EAGAIN;
 
 	return ret;
 }
