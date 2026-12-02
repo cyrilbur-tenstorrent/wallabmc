@@ -14,6 +14,7 @@ import asyncio
 import getpass
 import os
 import shlex
+import signal
 import socket
 import ssl
 import sys
@@ -283,6 +284,13 @@ async def main():
         parser.error("--chunk must be at least 1")
     if args.password is None:
         args.password = getpass.getpass("BMC password: ")
+
+    if args.listen or args.exec or not sys.stdin.isatty():
+        # Not a terminal session, where Ctrl-C is a byte for the host and
+        # Enter ~ . ends the session. Let Ctrl-C kill the process at once,
+        # rather than end the session and wait for the BMC's answer, which
+        # comes only once it has taken the input already sent.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
 
     if args.listen:
         return await run_listen(args)
