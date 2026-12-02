@@ -223,6 +223,13 @@ for each. Boards with one console have "Host", on port 22 and
 /console/rcpu. See
 [the bindings](dts/bindings/).
 
+### Console history
+
+Add ``?history=1`` to the websocket URL to first get the console output the BMC
+has kept, the last ``CONFIG_APP_CONSOLE_LOG_SIZE`` bytes, so that what the host
+printed before anyone was connected isn't lost; the web UI's terminal does
+this.
+
 ### JTAG
 
 Each ``wallabmc,jtag-gpio`` devicetree node is a chain the BMC bit-bangs for
