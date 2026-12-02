@@ -7,6 +7,10 @@ Connect a WallaBMC console websocket to stdin/stdout, a command, or a socket.
     ws-pipe.py wss://bmc/console/host -k --exec 'expect boot.exp'
     ws-pipe.py wss://bmc/jtag -k --listen 7777        then OpenOCD remote_bitbang to port 7777
 
+Input to the host console is paced by pings, so that it is never far ahead
+of the BMC's UART and the end of the input means the BMC has it all. The
+BMC shell and JTAG don't answer pings, and their input isn't paced.
+
 Requires the websockets package, version 14 or later.
 """
 import argparse
@@ -37,13 +41,38 @@ def nodelay(sock):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
-async def pump_in(ws, reader, escape, chunk):
+# The host console answers a ping only once it has written the input sent
+# before it to the UART, 11.5 KB/s at 115200 baud, so a pong says that input
+# has been delivered. Waiting for one after each frame keeps a pipeline's
+# input from piling up in buffers far ahead of the BMC, where the end of it
+# would be seen, and the session ended, with most of it still to go. The
+# BMC shell and JTAG don't answer pings, so a session starts by seeing
+# whether its endpoint does.
+PROBE_TIMEOUT = 2  # seconds for the first pong before concluding they don't come
+PONG_TIMEOUT = 10  # seconds for a later pong before giving up on pacing
+
+
+async def pong(ws, timeout):
+    """Send a ping and wait for its pong. False if it doesn't come in time."""
+    try:
+        waiter = await ws.ping()
+        await asyncio.wait_for(asyncio.shield(waiter), timeout)
+        return True
+    except asyncio.TimeoutError:
+        return False
+
+
+async def pump_in(ws, reader, escape, chunk, probe):
     """Send what is read from reader to the websocket, at most chunk bytes a frame.
 
     With escape, Enter ~ . ends the session like ssh. The ~ is held back
     until the next byte shows whether it was an escape.
+
+    probe is the task finding out whether the endpoint answers pings. If
+    it does, each frame is followed by a ping and the next waits for the pong.
     """
     esc = 0  # 0: normal, 1: after Enter, 2: after Enter ~ (the ~ is held)
+    pace = None  # not known until the probe is done
     try:
         while True:
             data = await reader.read(chunk)
@@ -72,7 +101,12 @@ async def pump_in(ws, reader, escape, chunk):
                 out = data
 
             if out:  # an empty frame reads as a closed connection on the BMC
+                if pace is None:
+                    pace = await probe
                 await ws.send(bytes(out))
+                if pace and not await pong(ws, PONG_TIMEOUT):
+                    log("The BMC has stopped answering pings, input is no longer paced")
+                    pace = False
     except (asyncio.CancelledError, websockets.exceptions.ConnectionClosed):
         return "closed"
 
@@ -89,9 +123,9 @@ async def pump_out(ws, write):
     return "closed"
 
 
-async def bridge(args, ws, reader, write, escape=False):
+async def bridge(args, ws, probe, reader, write, escape=False):
     """Run the session until either side finishes. Returns how the input side ended."""
-    reading = asyncio.create_task(pump_in(ws, reader, escape, args.chunk))
+    reading = asyncio.create_task(pump_in(ws, reader, escape, args.chunk, probe))
     writing = asyncio.create_task(pump_out(ws, write))
     done, _ = await asyncio.wait({reading, writing}, return_when=asyncio.FIRST_COMPLETED)
 
@@ -102,9 +136,9 @@ async def bridge(args, ws, reader, write, escape=False):
         except asyncio.TimeoutError:
             pass
 
-    for task in (reading, writing):
+    for task in (reading, writing, probe):
         task.cancel()
-    await asyncio.gather(reading, writing, return_exceptions=True)
+    await asyncio.gather(reading, writing, probe, return_exceptions=True)
     return reading.result() if reading.done() and not reading.cancelled() else "closed"
 
 
@@ -134,8 +168,10 @@ def connect(args):
 
 
 async def open_session(args, ws):
+    """Authenticate, and return the task finding out whether the endpoint answers pings."""
     await ws.send(f"Auth:admin_{args.password}")
     nodelay(ws.transport.get_extra_info("socket"))
+    return asyncio.create_task(pong(ws, PROBE_TIMEOUT))
 
 
 async def stdin_reader():
@@ -169,7 +205,7 @@ async def run_stdio(args):
     status = 1
     try:
         async with connect(args) as ws:
-            await open_session(args, ws)
+            probe = await open_session(args, ws)
             if args.exec:
                 proc = await asyncio.create_subprocess_exec(
                     *shlex.split(args.exec), stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
@@ -182,7 +218,7 @@ async def run_stdio(args):
                 reader = await stdin_reader()
                 write = stdout_write
 
-            await bridge(args, ws, reader, write, escape)
+            await bridge(args, ws, probe, reader, write, escape)
             status = 0
             if ws.close_code not in (None, 1000):
                 # The BMC dropped the connection: a bad password, or a console
@@ -216,13 +252,13 @@ async def run_listen(args):
             log(f"{name}: connected, opening {args.url}")
             try:
                 async with connect(args) as ws:
-                    await open_session(args, ws)
+                    probe = await open_session(args, ws)
 
                     async def write(data):
                         writer.write(data)
                         await writer.drain()
 
-                    how = await bridge(args, ws, reader, write)
+                    how = await bridge(args, ws, probe, reader, write)
                     log(f"{name}: {'client closed' if how == 'eof' else 'BMC closed'}")
             except Exception as e:
                 log(f"{name}: {e}")
