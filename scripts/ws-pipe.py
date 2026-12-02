@@ -36,8 +36,8 @@ def nodelay(sock):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
-async def pump_in(ws, reader, escape):
-    """Send what is read from reader to the websocket.
+async def pump_in(ws, reader, escape, chunk):
+    """Send what is read from reader to the websocket, at most chunk bytes a frame.
 
     With escape, Enter ~ . ends the session like ssh. The ~ is held back
     until the next byte shows whether it was an escape.
@@ -45,7 +45,7 @@ async def pump_in(ws, reader, escape):
     esc = 0  # 0: normal, 1: after Enter, 2: after Enter ~ (the ~ is held)
     try:
         while True:
-            data = await reader.read(4096)
+            data = await reader.read(chunk)
             if not data:
                 return "eof"
 
@@ -90,7 +90,7 @@ async def pump_out(ws, write):
 
 async def bridge(args, ws, reader, write, escape=False):
     """Run the session until either side finishes. Returns how the input side ended."""
-    reading = asyncio.create_task(pump_in(ws, reader, escape))
+    reading = asyncio.create_task(pump_in(ws, reader, escape, args.chunk))
     writing = asyncio.create_task(pump_out(ws, write))
     done, _ = await asyncio.wait({reading, writing}, return_when=asyncio.FIRST_COMPLETED)
 
@@ -264,6 +264,9 @@ async def main():
                         help="websocket subprotocol to request")
     parser.add_argument("--ping", type=float, metavar="SECONDS",
                         help="send a websocket ping this often (the host console answers them, the BMC shell does not)")
+    parser.add_argument("-c", "--chunk", type=int, default=2048, metavar="BYTES",
+                        help="send input in frames of at most this many bytes (default 2048); "
+                             "each is one TLS record, which the BMC can't receive beyond 4 KiB")
     parser.add_argument("-l", "--linger", type=float, default=0.2, metavar="SECONDS",
                         help="after input ends, keep showing output for this long (default 0.2)")
     parser.add_argument("-w", "--wait", action="store_true",
@@ -276,6 +279,8 @@ async def main():
                            "one at a time, e.g. for OpenOCD's remote_bitbang")
     args = parser.parse_args()
 
+    if args.chunk < 1:
+        parser.error("--chunk must be at least 1")
     if args.password is None:
         args.password = getpass.getpass("BMC password: ")
 
