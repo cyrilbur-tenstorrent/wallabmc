@@ -9,7 +9,9 @@ Connect a WallaBMC console websocket to stdin/stdout, a command, or a socket.
 
 Input to the host console is paced by pings, so that it is never far ahead
 of the BMC's UART and the end of the input means the BMC has it all. The
-BMC shell and JTAG don't answer pings, and their input isn't paced.
+BMC shell doesn't answer pings, and its input isn't paced. --no-pace turns
+pacing off for an endpoint that answers pings but answers each request
+anyway, such as JTAG, where the pong per write only adds a round trip.
 
 Requires the websockets package, version 14 or later.
 """
@@ -168,9 +170,14 @@ def connect(args):
 
 
 async def open_session(args, ws):
-    """Authenticate, and return the task finding out whether the endpoint answers pings."""
+    """Authenticate, and return the task finding out whether to pace input by pings.
+
+    Unless --no-pace, that is whether the endpoint answers them.
+    """
     await ws.send(f"Auth:admin_{args.password}")
     nodelay(ws.transport.get_extra_info("socket"))
+    if args.no_pace:
+        return asyncio.create_task(asyncio.sleep(0, result=False))
     return asyncio.create_task(pong(ws, PROBE_TIMEOUT))
 
 
@@ -304,6 +311,9 @@ async def main():
     parser.add_argument("-c", "--chunk", type=int, default=2048, metavar="BYTES",
                         help="send input in frames of at most this many bytes (default 2048); "
                              "each is one TLS record, which the BMC can't receive beyond 4 KiB")
+    parser.add_argument("--no-pace", action="store_true",
+                        help="don't wait for a pong after each frame before sending the next; "
+                             "for an endpoint that answers each request anyway, such as JTAG")
     parser.add_argument("-l", "--linger", type=float, default=0.2, metavar="SECONDS",
                         help="after input ends, keep showing output for this long (default 0.2)")
     parser.add_argument("-w", "--wait", action="store_true",
