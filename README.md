@@ -269,6 +269,35 @@ $ curl -sk -u admin:$PW https://wallabmc.local.net/redfish/v1/Managers/bmc/Netwo
 ]
 ```
 
+### Terminal UI
+
+``scripts/bmctl.py`` is a terminal UI for a BMC and its host. It brings the
+host consoles, BMC shell and JTAG websockets out to local TCP ports, one
+client at a time, for a terminal program or OpenOCD's ``remote_bitbang``,
+and shows the host's power state and the BMC's firmware version from
+Redfish. Up and Down select through its menus, the endpoints, the host
+control and the BMC control, and Enter takes the terminal to the selected
+console, until Enter ~ . brings it back, or does the selected action: host
+power on, off, cycle or reset, or a BMC reboot, each after a confirmation,
+or a firmware update, which asks for the image, offering the last one so
+that Enter uploads a new build of it, typed with Tab completion or picked
+from a tree of the directory typed so far, and uploads it with
+``fw-upload.py`` for the BMC reboot to install. q quits. It needs the
+``websockets`` and ``textual`` packages:
+
+```
+scripts/bmctl.py -k wallabmc.local.net
+openocd -c 'set BMC 127.0.0.1' -f boards/tenstorrent/common/openocd/ascalon-bmc.cfg
+nc 127.0.0.1 5001
+```
+
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. The BMC
+shell is on local port 5000, the host consoles that Redfish lists on 5001
+upward in that order, and the JTAG chains it lists on 7777 upward, the
+numbers of the BMC's own TCP ports; the first ports are at the top of the
+script. Host console input is paced by pings as above; BMC shell and JTAG
+input isn't.
+
 ### HTTPS certificates
 
 With ``CONFIG_APP_HTTPS`` each BMC generates its own HTTPS key on first boot
