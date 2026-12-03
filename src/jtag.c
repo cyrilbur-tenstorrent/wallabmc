@@ -22,6 +22,7 @@ LOG_MODULE_REGISTER(wallabmc_jtag, LOG_LEVEL_INF);
 
 #include "jtag.h"
 #include "jtag_server_tcp.h"
+#include "jtag_server_ws.h"
 
 #define NODE_NAME(node) DT_PROP_OR(node, label, DT_NODE_FULL_NAME(node))
 #define JTAG_SELECT(node, prop, idx)						\
@@ -316,6 +317,7 @@ int jtag_init(void)
 		LOG_INF("No JTAG interfaces.");
 
 	jtag_server_tcp_init();
+	jtag_server_ws_init();
 
 	return 0;
 }
