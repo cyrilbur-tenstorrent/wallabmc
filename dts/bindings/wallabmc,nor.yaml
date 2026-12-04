@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  The host's boot flash, where the BMC can write an image to it. The
+  boot flash writer takes the flash for the length of one job, a write,
+  a probe of the flash or a hold for a meter, and only while the host is
+  off: it refuses host power on, points the board mux (select) at the
+  MCU, writes the image it is sent, and gives the flash back. Without
+  effect on a board with a momentary power button
+  (CONFIG_APP_HOST_POWER_PULSE), where the BMC cannot keep the host off.
+  One node can be enabled.
+
+  The writer puts the mux lines in their idle state only when the
+  application starts. A board whose host needs the flash before that,
+  from reset and through MCUboot, sets the lines there itself, as the
+  Atlantis boards do with gpio-hogs. A BMC that is reset in a job then
+  gives the flash back at once.
+
+  Example:
+
+    boot_nor: boot-nor {
+        compatible = "wallabmc,nor";
+        label = "boot-flash";
+        flash = <&boot_flash>;
+        enable = <&qspi_mux_en>;
+        select = <&qspi_mux_in1 &qspi_mux_in2>;
+        select-mcu = <3>;
+        select-idle = <0>;
+    };
+
+compatible: "wallabmc,nor"
+
+include: base.yaml
+
+properties:
+  label:
+    type: string
+    description: Name used in log messages.
+
+  flash:
+    type: phandle
+    required: true
+    description: |
+      The flash device: sectors of CONFIG_APP_NOR_SECTOR_SIZE bytes
+      (4 KiB unless set), programmed 256 bytes at a time. Where the
+      driver gives a JEDEC ID, its third byte must be the capacity as a
+      power of two (0x18 for 16 MiB). The node must be enabled. Behind
+      a mux that is at the host when the BMC boots, the driver cannot
+      reach the flash then: give the node zephyr,deferred-init, and the
+      first job starts the driver.
+
+  enable:
+    type: phandle
+    description: |
+      Node with a gpios property that connects the mux when active. It
+      is released while the select lines change so the bus is never
+      split, and is active otherwise.
+
+  select:
+    type: phandles
+    description: |
+      Mux select lines, bit 0 first and four at most, that route the
+      flash between the host and the MCU. Driven to select-mcu during a
+      job and to select-idle, or left as inputs, otherwise.
+
+  select-mcu:
+    type: int
+    description: |
+      Value written to the select lines during a job: bit i sets
+      line i active. Required with select.
+
+  select-idle:
+    type: int
+    description: |
+      Value written to the select lines otherwise. Without it the lines
+      are left as inputs.
