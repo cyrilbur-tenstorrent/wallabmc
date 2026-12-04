@@ -1,0 +1,58 @@
+/*
+ * SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/gpio/gpio.h>
+
+/ {
+	/*
+	 * Stands in for the host's boot flash, for the tests of the writer:
+	 * four sectors of 1 KiB, in RAM
+	 */
+	sim_flash: sim-flash {
+		compatible = "zephyr,sim-flash";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		erase-value = <0xff>;
+		/* As a flash behind a mux: the first job starts the driver */
+		zephyr,deferred-init;
+
+		flash@0 {
+			compatible = "soc-nv-flash";
+			reg = <0x0 0x1000>;
+			erase-block-size = <1024>;
+			write-block-size = <1>;
+		};
+	};
+
+	/* The lines of a mux, so that CI turns one. They drive nothing here. */
+	flash-mux {
+		compatible = "gpio-leds";
+
+		flash_mux_en: flash_mux_en {
+			gpios = <&gpio1 0 GPIO_ACTIVE_LOW>;
+			label = "FLASH_MUX_EN";
+		};
+
+		flash_mux_in1: flash_mux_in1 {
+			gpios = <&gpio1 1 GPIO_ACTIVE_HIGH>;
+			label = "FLASH_MUX_IN1";
+		};
+
+		flash_mux_in2: flash_mux_in2 {
+			gpios = <&gpio1 2 GPIO_ACTIVE_HIGH>;
+			label = "FLASH_MUX_IN2";
+		};
+	};
+
+	boot-nor {
+		compatible = "wallabmc,nor";
+		label = "simflash";
+		flash = <&sim_flash>;
+		enable = <&flash_mux_en>;
+		select = <&flash_mux_in1 &flash_mux_in2>;
+		select-mcu = <3>;
+		select-idle = <0>;
+	};
+};

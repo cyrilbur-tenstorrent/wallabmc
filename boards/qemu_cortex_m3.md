@@ -13,3 +13,11 @@ QEMU does not use sysbuild.
 cd wallabmc
 west build -p always -b qemu_cortex_m3
 ```
+
+### Boot flash writer
+
+The overlay gives the machine a simulated flash of four 1 KiB sectors,
+in RAM, as the host's boot flash, behind three mux lines that drive
+nothing, so that CI builds the writer and runs its jobs that need no
+image: the flash probed, held with its mux at the BMC, and host power
+on refused meanwhile.
