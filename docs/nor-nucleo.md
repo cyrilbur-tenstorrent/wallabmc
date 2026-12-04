@@ -200,6 +200,32 @@ has the address.
 [When a write fails or stalls](nor.md#when-a-write-fails-or-stalls)
 has every error, and what a failed write leaves in the flash.
 
+## The hardware test
+
+`scripts/bringup/test-nor.py` sends test data over HTTPS, types the
+shell's `nor` commands on the BMC's console and compares what the BMC
+reports with what it sent. **It overwrites the whole flash.**
+[nor-slt.md](nor-slt.md) describes the test and how to read its
+results. What is different on this bench:
+
+- `--nucleo` says that the board is this stand-in. The run then takes
+  whatever flash ID answers, where an SLT must answer `c2 20 18`, and
+  its texts do not speak of an SLT.
+- `TTY` below is the ST-LINK's serial port, the BMC's console:
+  `/dev/ttyACM0` on most Linux computers. Every run needs it, and
+  pyserial: the test types its probes, holds and aborts there, and
+  reads the console as well. Nothing else may read that port meanwhile.
+
+```
+$ scripts/bringup/test-nor.py --nucleo --password-file pw.txt --tty TTY BMC
+$ scripts/bringup/test-nor.py --nucleo --password-file pw.txt --tty TTY BMC all
+```
+
+The first line runs the set `board`, the validation of a board as for
+an SLT, and the second the set `all`, which adds `abort`, `pieces` and
+`soak`. Each asks before it writes. `--list` names the tests and the
+sets.
+
 ## What it measured
 
 These figures are of an earlier form of the writer: the same

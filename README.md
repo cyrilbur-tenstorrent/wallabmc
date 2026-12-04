@@ -278,6 +278,9 @@ commands, what the BMC does during a write, what a write that failed
 leaves in the flash, the HTTP endpoints, and how to test a change to
 the writer.
 
+To validate the boot flash path of a new Atlantis SLT board at
+bring-up, see [docs/nor-slt.md](docs/nor-slt.md).
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for information on how to contribute to this project.

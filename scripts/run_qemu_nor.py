@@ -6,6 +6,9 @@
 # /nor endpoints answer, what a write leaves in the flash when its image
 # comes in one request or in pieces, is cut short, aborted or turned
 # down, the shell's nor commands, and scripts/nor-write.py.
+# It also runs scripts/bringup/test-nor.py, the validation of a board,
+# against the firmware, on this image's flash of four sectors: that
+# test needs pyserial, and is left out without it.
 #
 # The script does not take the BMC's word for what the flash holds. The
 # flash of this image is an array in its RAM: the script finds the array
@@ -23,9 +26,11 @@
 import argparse
 import base64
 import http.client
+import importlib.util
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -35,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import tty
 import zlib
 
 CLIENT = os.path.join(os.path.dirname(__file__), "nor-write.py")
@@ -65,6 +71,7 @@ try:
 except tool.NETERR as e:
     tool.fail(str(e))
 """
+TEST = os.path.join(os.path.dirname(__file__), "bringup", "test-nor.py")
 AUTH = "Basic " + base64.b64encode(b"admin:testpw").decode()
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 KEYS = ["flash", "state", "stalled", "host_off", "size", "done",
@@ -185,6 +192,25 @@ class Bmc:
             if not data:
                 return
             self.raw += data.decode(errors="replace")
+
+    def serial(self):
+        """A pseudo-terminal that is the BMC's console as well, for a tool
+        that types on a serial port: its name. What the BMC prints from
+        now on goes there too, and what is typed there goes to the BMC."""
+        master, slave = os.openpty()    # the slave end stays open
+        tty.setraw(slave)
+
+        def relay(at=len(self.raw)):
+            while True:
+                if select.select([master], [], [], POLL_S)[0]:
+                    self.p.stdin.write(os.read(master, 256))
+                    self.p.stdin.flush()
+                new = self.raw[at:]
+                at += len(new)
+                os.write(master, new.encode())
+
+        threading.Thread(target=relay, daemon=True).start()
+        return os.ttyname(slave)
 
     def said(self, mark=0):
         """What the console printed from raw[mark] on, without colours"""
@@ -1084,6 +1110,24 @@ def nor_write(bmc):
                      done=SECTOR, sectors_written=0, sectors_unchanged=1), st)
 
 
+def board_test(bmc):
+    """scripts/bringup/test-nor.py, the validation of a board, on the
+    four sectors of this image's flash. It types its probes and holds on
+    the BMC's console, which it wants as a serial port."""
+    if not importlib.util.find_spec("serial"):
+        print("     (no pyserial: scripts/bringup/test-nor.py is not run)")
+        return
+    r = run(bmc, [sys.executable, TEST, "--qemu", "--yes", "--password-file",
+                  "/dev/stdin", "--log-dir", bmc.tmp.name, "--tty",
+                  bmc.serial(), "http://127.0.0.1:%d" % bmc.port], b"testpw\n")
+    out = r.stdout.decode()
+    bmc.model = bytearray(b"\xff" * bmc.flash_size)
+    bmc.flash_is("test-nor.py --qemu: exit 0, its seven tests pass, and the "
+                 "flash is left blank",
+                 r.returncode == 0 and "=== PASS: 7 passed" in out,
+                 r.returncode, out[-300:])
+
+
 def console(bmc):
     """Nothing went wrong in the BMC that it could say"""
     bad = [line for line in bmc.said().splitlines()
@@ -1093,7 +1137,7 @@ def console(bmc):
 
 GROUPS = (status_before, refusals, sector_step, slow_upload, pieces,
           sender_leaves, meanwhile, aborts, host_on, probe_and_hold, http2,
-          nor_write, console)
+          nor_write, board_test, console)
 
 
 def main():

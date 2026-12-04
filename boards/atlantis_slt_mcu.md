@@ -33,6 +33,10 @@ host power on is refused meanwhile.
 [The boot flash writer](../docs/nor.md) has the rest. No Atlantis board
 has run it.
 
+[scripts/bringup/test-nor.py](../scripts/bringup/test-nor.py) validates
+the flash path of a board at bring-up, and overwrites the flash to do
+it: [docs/nor-slt.md](../docs/nor-slt.md) is the procedure.
+
 ### Building
 ```
 cd wallabmc

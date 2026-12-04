@@ -48,3 +48,8 @@ scripts/run_qemu_nor.py build/zephyr/zephyr.elf
 The run needs `qemu-system-arm`, and curl for its HTTP/2 checks. It
 takes a free port of this computer by itself, and `-v` prints the
 BMC's console at the end. CI does not run it.
+
+One of its checks runs the board test,
+[scripts/bringup/test-nor.py](../scripts/bringup/test-nor.py), against
+the firmware, with a pseudo-terminal for the BMC's console. That check
+needs pyserial, and is left out without it.

@@ -926,6 +926,10 @@ Bring-up checklist
    With J81 fitted and J51 open the x16 slot PERST# must follow it.
 #. Measure SYS_RSTN with a USB-C cable on J71 to an idle host (Known
    issues).
+#. Validate the boot flash path with ``scripts/bringup/test-nor.py``.
+   ``docs/nor-slt.md`` is the procedure, from the mux lines measured
+   while ``nor hold`` has the flash to a boot of the SoC from what the
+   BMC wrote. It overwrites the flash.
 
 Feature work
 ============
