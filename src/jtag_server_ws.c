@@ -49,11 +49,12 @@ struct jtag_websocket {
 
 static void ws_server_cb(struct net_socket_service_event *evt);
 
-NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(jtag_ws_server, ws_server_cb, 1);
-
 static void ws_end_client_connection(struct jtag_websocket *ws)
 {
 	LOG_INF("%s jtag: closing websocket #%d", ws->jtag->name, ws->fds[0].fd);
+
+	jtag_select(ws->jtag, ws->jtag->select_idle);
+	jtag_pins_disable(ws->jtag);
 
 	(void)net_socket_service_unregister(ws->svc);
 	(void)websocket_unregister(ws->fds[0].fd);
@@ -161,6 +162,12 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 	if (evt->event.fd != ws->fds[0].fd)
 		return;
 
+	/*
+	 * The websocket may have read more from the socket than it hands
+	 * over, and poll does not see that: read until there is no more.
+	 */
+again:
+	nreplies = 0;
 	rc = ws_recv(ws, ws_recv_buf, sizeof(ws_recv_buf), false);
 	if (rc <= 0)
 		return;
@@ -181,9 +188,11 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 	}
 
 	if (nreplies > 0 && ws_send(ws, replies, nreplies, true) < 0) {
+		/* ws_send() has ended the client */
 		LOG_WRN("%s: client send() error: %d", jtag->name, errno);
-		ws_end_client_connection(ws);
+		return;
 	}
+	goto again;
 }
 
 static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, void *user_data)
@@ -218,9 +227,14 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 	ctx->fds[0].events = ZSOCK_POLLIN;
 	ctx->new_client = true;
 
+	jtag_pins_enable(jtag);
+	jtag_select(jtag, jtag->select_mcu);
+
 	ret = net_socket_service_register(ctx->svc, ctx->fds,
 					  ARRAY_SIZE(ctx->fds), ctx);
 	if (ret < 0) {
+		jtag_select(jtag, jtag->select_idle);
+		jtag_pins_disable(jtag);
 		jtag_port_release(jtag);
 		LOG_ERR("Failed to register socket service, %d", ret);
 		goto error;

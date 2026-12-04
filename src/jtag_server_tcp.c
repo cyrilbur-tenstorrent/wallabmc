@@ -110,6 +110,7 @@ static void jtag_handle_client(int i, short revents)
 disconnect:
 		jtag_select(jtag, jtag->select_idle);
 		jtag_pins_disable(jtag);
+		close(jtag->client_fd);
 		jtag->client_fd = -1;
 		poll_fds_client[i].fd = -1;
 		jtag_port_release(jtag);

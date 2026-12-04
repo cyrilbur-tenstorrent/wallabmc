@@ -201,7 +201,7 @@ static void jtag_set_pins(struct jtag *jtag, uint8_t pins)
 			 */
 			barrier_dmem_fence_full();
 		}
-		gpio_pin_set_dt(&jtag->tdi, tck);
+		gpio_pin_set_dt(&jtag->tck, tck);
 		jtag->tck_prev = tck;
 		if (tck == 0) {
 			/*
