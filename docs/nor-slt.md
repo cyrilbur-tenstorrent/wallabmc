@@ -292,6 +292,28 @@ Under a `FAIL` the run prints what it knows, in these parts:
 | `What to check` | What to measure or look at next. Start here |
 | `Now`, `See` | The state that the flash and the BMC are left in, where the explanation has one, and the heading of this page that says more |
 
+This `FAIL` is from the simulated board,
+[nor_sim.py](../scripts/bringup/nor_sim.py), on 2026-12-04, with a
+cell that does not program in each of three sectors:
+
+```
+FAIL zero               15.7 s  sectors that refused the data: 3, 0x184000-0x186fff; sent once more,
+                                0 of the first 3 took it (sectors written: 4093, 3 ms each; RX
+                                buffer errors logged: 0)
+     Its console: [00:00:18.647,000] <err> wallabmc_nor: boot-flash: verify mismatch at 0x184000
+     Its console: [00:00:18.647,000] <err> wallabmc_nor: boot-flash: verify mismatch
+     Its console: [00:00:28.677,000] <err> wallabmc_nor: boot-flash: verify mismatch at 0x186000
+     Its console: [00:00:28.677,000] <err> wallabmc_nor: boot-flash: verify mismatch
+     What it means (cells): Sectors refuse the data, twice in a pass, while others take it: cells
+         that do not program or erase, or a protected range.
+     What to check:
+       - Run the test again: the same sectors every time are the flash, other sectors every time are
+         the signals.
+       - The result line and the log have the sectors.
+     Now: A refused sector may hold neither the old data nor the new.
+     See: docs/nor-slt.md, "When a test fails"
+```
+
 `scripts/bringup/test-nor.py --explain` prints every explanation, and
 `--explain NAME` one: this page does not repeat them. They were
 written before any board had failed: a failure may fit none of them.
@@ -375,6 +397,41 @@ and does not read the mux lines back: a pass shows its side only.
 | The SoC boots from the flash | [Step 5](#step-5-write-the-boot-images-and-boot) |
 | Another reader finds in the flash what the BMC wrote | Nothing but the BMC has read the flash: the writer has no request that returns its content. The SoC is the first other reader, in step 5 |
 
+## Try it without a board
+
+[nor_sim.py](../scripts/bringup/nor_sim.py) is a simulated board: the
+BMC's boot flash writer on this computer, over plain HTTP, with the
+flash of an SLT in memory and a pseudo-terminal as its console. Use it
+to see a run, and a failure, before a board is on the bench. Start it
+in one terminal, with a fault if you like, and run the test in another
+with the console and the address that it printed. The password is
+`sim`:
+
+```
+$ scripts/bringup/nor_sim.py --http 0 bad=0x184000+3
+console /dev/pts/11
+Boot flash writer on http://127.0.0.1:38787, password sim
+
+$ scripts/bringup/test-nor.py --tty /dev/pts/11 http://127.0.0.1:38787
+```
+
+`--http 0` takes any free port. `bad=0x184000+3` is a cell that does
+not program in each of three sectors. Among the other faults are
+`no-flash`, `cold`, `protected` and `stall=100`: `--help` names them
+all. `--flash FILE` keeps the flash in a file: stop the simulated
+board after `unique`, start it again on that file, and it has been
+through the power cycle of step 4. `scripts/nor-write.py` writes to it
+too.
+
+[run_nor_selftest.py](../scripts/bringup/run_nor_selftest.py) checks
+the test itself. It runs the test against a healthy simulated board
+and one for each fault, and compares the exit status, the verdicts and
+the names of the explanations with what it expects. `--list` names its
+cases, and `--show protected` prints the run of that case as a user
+sees it. Neither script runs the firmware: the simulated board was
+written from the same reading of `src/nor.c` as the test.
+[Testing the writer](nor.md#testing-the-writer) says what does.
+
 ## What has run where
 
 | Where | What | When |
@@ -383,3 +440,4 @@ and does not read the mux lines back: a pass shows its side only.
 | The NUCLEO-F756ZG stand-in | Not this form of the writer or of the test. An earlier form of both, with the same per-sector logic behind another interface: [nor-nucleo.md](nor-nucleo.md#what-it-measured) | 2026-11-27 and 2026-11-30 |
 | QEMU | The firmware, with `test-nor.py --qemu`: the validation of step 3 over plain HTTP, on a simulated flash of four 1 KiB sectors that has no ID, with a pseudo-terminal as the BMC's console. [run_qemu_nor.py](../scripts/run_qemu_nor.py) runs it | 2026-12-04 |
 | The firmware built as a Linux program (Zephyr's `native_sim`) | The upload over HTTPS: `scripts/nor-write.py` in one request and in pieces, and eleven tests of `test-nor.py`, with the program's own console, on a flash of 2 MiB in RAM. It used the computer's sockets in place of Zephyr's TCP, on a bed that is not in this repository | 2026-12-04 |
+| The simulated board | The test, not the firmware: all 59 cases of [run_nor_selftest.py](../scripts/bringup/run_nor_selftest.py), its two slow ones among them | 2026-12-04 |
