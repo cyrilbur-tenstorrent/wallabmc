@@ -21,6 +21,18 @@ boot ROM and HILT console at 9600 baud (set ``current-speed`` on
 ``usart2`` to 115200 once the OTP option is fused): TCP port 23 and the
 RCPU Console. The TCP ports are raw; use ``nc``, not ``telnet``.
 
+### Boot flash
+
+The SoC's boot flash is behind a mux that the BMC controls, and while
+the host is off the BMC can write an image to it:
+[scripts/nor-write.py](../scripts/nor-write.py) sends one, and the
+`nor` shell command shows what the writer is doing. The BMC takes the
+flash for the length of a write, writes the 4 KiB sectors that differ
+from the image, reads each back and gives the flash back to the SoC;
+host power on is refused meanwhile.
+[The boot flash writer](../docs/nor.md) has the rest. No Atlantis board
+has run it.
+
 ### Building
 ```
 cd wallabmc

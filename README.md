@@ -257,7 +257,7 @@ certificates](docs/https-certificates.md).
 
 ### Writing the boot flash
 
-On a board whose boot flash the BMC can reach, the
+On a board whose boot flash the BMC can reach, the Atlantis SLT, the
 BMC can write an image to it while the host is off.
 [nor-write.py](scripts/nor-write.py) sends the image and checks the
 result:

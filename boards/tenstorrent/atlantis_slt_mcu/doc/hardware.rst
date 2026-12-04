@@ -215,8 +215,13 @@ Implemented in WallaBMC
      - Level-shifted link to SoC I2C2 (enabled, unused)
    * - PE5, PE6, PE7
      - QSPI_MUX_EN, IN1, IN2
-     - ``qspi_mux_*`` + gpio-hogs
-     - Boot flash given to the SoC (all low)
+     - ``qspi_mux_*`` + gpio-hogs, ``boot_nor``
+     - Boot flash given to the SoC (all low), or to the MCU for the
+       length of a job of the boot flash writer (EN low, IN1/IN2 high)
+   * - PF6-PF9, PB2, PB6
+     - STM_QSPI_*
+     - ``quadspi``, ``boot_flash``
+     - MCU access to the boot flash while the mux selects it
    * - PE8, PG3, PG4
      - SDIO_MUX_EN, IN1, IN2
      - ``sdio_mux_*`` + gpio-hogs
@@ -239,11 +244,6 @@ Defined in the DTS, not yet used
      - Bidir
      - SoC GPIO_DATA[2/8/11/12] through auto-direction shifters. GPIO11/12
        also on header J53 pins 3/1
-   * - PF6-PF9, PB2, PB6
-     - STM_QSPI_*
-     - ``quadspi`` (disabled)
-     -
-     - MCU access to the boot flash when the mux selects it
    * - PC8-PC12, PD2
      - STM_SDIO_*
      - ``sdmmc1`` (disabled)
@@ -664,9 +664,14 @@ Boot flash and SD muxes
   MCU drives it low; IN1/IN2 (PE6/PE7) both low route it to the SoC, both
   high to the MCU QUADSPI. Never drive IN1 and IN2 differently (it splits
   the bus). WallaBMC hogs all three low so the SoC can boot from NOR as
-  soon as it is released from reset, in MCUboot as well as the app. The
-  ``quadspi`` node is defined but disabled; programming the flash from the
-  BMC is a follow-up.
+  soon as it is released from reset, in MCUboot as well as the app. Only
+  for a job of the boot flash writer (``nor probe``, ``nor hold`` or a
+  write; see ``docs/nor.md``), which needs the host off and keeps it
+  off, does the app raise EN, drive IN1/IN2 high and lower EN again, a
+  millisecond apart, and the reverse when the job ends. The QUADSPI
+  drives its pins only once the first probe or write has started the
+  flash driver; until then the MCU pulls its chip select, PB6, up, from
+  boot and in MCUboot.
 - **SD**: slot S1 is wired straight to SoC SDIO0 (the MCU sees only its
   card detect on PA8). Slot S2 is behind U20 with the same control scheme
   (PE8 EN, PG3/PG4 IN); WallaBMC hogs them low so S2 belongs to SoC SDIO1.
@@ -935,6 +940,6 @@ Feature work
    brought back after a BMC reset, which powers it off.
 #. TMP117 and EEPROM support on ``i2c2`` (board temperature, identity).
 #. PMBus telemetry over ``i2c4`` when J67/J68 give the bus to the MCU.
-#. QSPI flash programming and SD slot S2 access through the muxes.
+#. SD slot S2 access through its mux.
 #. RTC on the LSE crystal once Y13 is verified.
 #. Report the fault inputs and the last trip in the shell and Redfish.

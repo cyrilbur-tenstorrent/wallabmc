@@ -725,7 +725,9 @@ the SoC owns both. The SLT's strap headers are gone: QSPI_MUX_IN1/IN2 have
 4.7K pull-ups to P3V3 (R511/R513) that the hogs override, and the SD mux
 inputs have no pulls. Slot S1 is wired straight to SoC SDIO0; both slots
 gained ESD diodes. U21 and the flash are on P3V3, U20 and the slots on
-DVDD_3V3.
+DVDD_3V3. The SLT's boot flash writer (``docs/nor.md``) is not enabled
+here: it writes only with the host off, and P3V3 exists only after
+PS_ON.
 
 I2C buses
 =========
@@ -982,6 +984,7 @@ Feature work
    use the board ID straps to tell EVB and SLT apart if one image serves
    both.
 #. PMBus telemetry over ``i2c4`` after the R930-R933 rework.
-#. QSPI flash programming and SD slot S2 access through the muxes.
+#. QSPI flash programming, which needs P3V3 up with the SoC held off,
+   and SD slot S2 access through its mux.
 #. RTC on the LSE crystal once Y13 is verified.
 #. Report the fault inputs and the last trip in the shell and Redfish.

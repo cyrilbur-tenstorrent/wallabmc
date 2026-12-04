@@ -398,6 +398,11 @@
 	status = "disabled";
 };
 
+/* With nothing driving it IO1 reads 0: an absent flash is never "busy" */
+&quadspi_bk1_io1_pf9 {
+	bias-pull-down;
+};
+
 /* SD slot S2 through mux U20 */
 &sdmmc1 {
 	pinctrl-0 = <&sdmmc1_d0_pc8 &sdmmc1_d1_pc9 &sdmmc1_d2_pc10

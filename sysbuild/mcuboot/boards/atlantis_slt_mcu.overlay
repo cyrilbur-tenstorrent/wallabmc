@@ -21,3 +21,17 @@
 &flash0 {
     erase-block-size = <DT_SIZE_K(256)>;
 };
+
+/*
+ * The host's boot flash, on the QUADSPI, is for the application alone
+ * (src/nor.c): MCUboot never reads or writes it. Both nodes go: the
+ * flash would build its driver into the bootloader and the QUADSPI
+ * interrupt would lengthen its vector table.
+ */
+&quadspi {
+    status = "disabled";
+};
+
+&boot_flash {
+    status = "disabled";
+};

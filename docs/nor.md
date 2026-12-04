@@ -14,6 +14,7 @@ Contents:
 - [When a write fails or stalls](#when-a-write-fails-or-stalls)
 - [HTTP endpoints](#http-endpoints)
 - [Boards, devicetree and Kconfig](#boards-devicetree-and-kconfig)
+- [Flash parts](#flash-parts)
 - [Known issues and open questions](#known-issues-and-open-questions)
 - [Testing the writer](#testing-the-writer)
 
@@ -141,7 +142,8 @@ an earlier form of the writer on a Nucleo board with a flash module
   The job reads the ID and checks the capacity and the 4 KiB erase.
 - **A hold turns the mux and nothing else**, so it works where no flash
   answers. Until the first probe or write after a boot of the BMC, the
-  MCU does not drive the flash's pins: clock, chip select and data.
+  MCU does not drive the flash's pins: clock, chip select and data. On
+  the Atlantis SLT it pulls the chip select up from boot.
 - **A write goes a 4 KiB sector at a time, as the image arrives.** Where
   the image covers only part of a sector, the rest is read from the
   flash. A sector that holds its bytes already is left alone. Any other
@@ -288,6 +290,8 @@ lines and the values that turn them to the MCU and back.
 
 | Board | Its flash |
 | --- | --- |
+| Atlantis SLT | U19, a 16 MiB MX25L12833F, behind the mux U21: [atlantis_slt_mcu.md](../boards/atlantis_slt_mcu.md#boot-flash) |
+| Atlantis EVB | The same flash and mux, not enabled: [Known issues](#known-issues-and-open-questions) has the reason |
 | `qemu_cortex_m3` | A simulated flash of four 1 KiB sectors, in RAM: [qemu_cortex_m3.md](../boards/qemu_cortex_m3.md#boot-flash-writer) |
 
 - `CONFIG_APP_NOR` builds the writer. It is on wherever such a node is
@@ -298,6 +302,23 @@ lines and the values that turn them to the MCU and back.
 - `CONFIG_APP_NOR_SECTOR_SIZE` is what the flash erases at a time (4096
   bytes), and `CONFIG_APP_NOR_STACK_SIZE` the stack of the thread that
   does the flash work (2048 bytes).
+- On the Atlantis SLT image (2026-12-04) the writer takes 4.4 KiB of the
+  main RAM (94.9 % to 96.6 % full), 4 KiB of the DTCM, the MCU's second
+  memory, for its sector buffer, and 17.8 KiB of the BMC's own flash.
+
+## Flash parts
+
+The Atlantis SLT carries the MX25L12833F, whose JEDEC ID is `c2 20 18`.
+Any 16 MiB SPI NOR with SFDP tables and a 4 KiB sector erase, on the
+same pins, is written the same way, if the last byte of its ID is its
+capacity as a power of two: `18` for 16 MiB. A part that says its
+capacity another way is turned down as `unsupported flash`.
+
+All transfers are single-line, at 8 MHz, and the BMC never writes the
+flash's status register. A part larger than 16 MiB is not supported: the
+flash driver switches it to 4-byte addresses before the BMC turns it
+down, and it stays that way until its supply is cycled. Reboot the BMC
+after fitting another part.
 
 ## Known issues and open questions
 
@@ -306,10 +327,15 @@ of it (2026-12-04): what follows is how the sources read.
 
 | Issue or open question | What is known |
 | --- | --- |
-| The flash driver waits for the flash without a time limit | [Above](#when-a-write-fails-or-stalls) has what follows from that. |
+| The flash driver waits for the flash without a time limit | [Above](#when-a-write-fails-or-stalls) has what follows from that. On Atlantis the MCU pulls the flash's data output down, so a flash that is disconnected reads as ready, and as zeroes. One whose output is stuck high stalls a job |
 | A QUADSPI controller that is left busy makes the driver give up for good | The known cause is a speculative read, by the Cortex-M7, of the controller's memory-mapped window: the QUADSPI then runs its last read command again, and nothing collects it. The devicetree node `quadspi_memory` makes the MPU guard that window, and the Atlantis board files keep the node for that reason |
 | A BMC that halts on a fatal error in a job | It keeps the mux at the MCU until it is reset. A reset gives the flash back: on Atlantis, gpio-hogs have the mux at the SoC from boot, in MCUboot too |
 | Who can write the flash | Whoever has the BMC's admin login can replace the host's boot firmware while the host is off, and have host power on refused for as long as a job runs. `CONFIG_APP_NOR=n` removes the writer |
+| The EVB is not served | Its flash and mux are on a rail that the BMC turns on only to power the host: the flash cannot be written with the host off |
+| Whose flash is it? | The plan for the BMC's own firmware update on Atlantis keeps its second image on a SPI NOR outside the MCU (`boards/nucleo_f767zi_atlantis.overlay` has that layout, switched off), and the only SPI NOR on the SLT is this one. The writer treats the whole flash as the SoC's |
+| The QUADSPI data lines IO2 and IO3 | They reach the flash's write-protect and reset pins through the mux. What the QUADSPI does with them during single-line transfers is not known, nor whether the flash can be written at the levels that they then have |
+| The chip select before the first job | The QUADSPI drives the flash's chip select only once the flash driver has started, at the first probe or write after a boot. That job, or a hold before it, connects the flash to the MCU's pin earlier. On the Atlantis SLT the MCU pulls the pin up from boot for that reason. It is not known whether the board has a pull-up of its own on the flash side of the mux |
+| The state that the SoC's firmware leaves the flash in | The flash keeps its supply while the host is off, and the BMC does not reset it. Left in a mode that single-line commands do not reach, such as QPI, it would not answer until the board's power is cycled |
 | The nor thread's stack | It has 2 KiB (`CONFIG_APP_NOR_STACK_SIZE`). What it uses on a board is not measured |
 | Times on hardware | Nothing of this form has been timed on a board: how long a whole image takes over HTTPS, and how much a write slows the web interface |
 
