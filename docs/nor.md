@@ -307,7 +307,7 @@ of it (2026-12-04): what follows is how the sources read.
 | Issue or open question | What is known |
 | --- | --- |
 | The flash driver waits for the flash without a time limit | [Above](#when-a-write-fails-or-stalls) has what follows from that. |
-| A QUADSPI controller that is left busy makes the driver give up for good | The known cause is a speculative read, by the Cortex-M7, of the controller's memory-mapped window: the QUADSPI then runs its last read command again, and nothing collects it. The devicetree node `quadspi_memory` makes the MPU guard that window |
+| A QUADSPI controller that is left busy makes the driver give up for good | The known cause is a speculative read, by the Cortex-M7, of the controller's memory-mapped window: the QUADSPI then runs its last read command again, and nothing collects it. The devicetree node `quadspi_memory` makes the MPU guard that window, and the Atlantis board files keep the node for that reason |
 | A BMC that halts on a fatal error in a job | It keeps the mux at the MCU until it is reset. A reset gives the flash back: on Atlantis, gpio-hogs have the mux at the SoC from boot, in MCUboot too |
 | Who can write the flash | Whoever has the BMC's admin login can replace the host's boot firmware while the host is off, and have host power on refused for as long as a job runs. `CONFIG_APP_NOR=n` removes the writer |
 | The nor thread's stack | It has 2 KiB (`CONFIG_APP_NOR_STACK_SIZE`). What it uses on a board is not measured |
