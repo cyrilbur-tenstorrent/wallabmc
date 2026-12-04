@@ -625,6 +625,36 @@ config DEFAULT_WIFI_PASSWORD
 	depends on APP_WIFI
 	default ""
 
+config APP_NOR
+	bool "Write images to the host's boot flash"
+	depends on DT_HAS_WALLABMC_NOR_ENABLED
+	depends on !APP_HOST_POWER_PULSE
+	default y
+	select FLASH
+	select CRC
+	imply FLASH_JESD216_API
+	help
+	  Write an image to the flash in the wallabmc,nor devicetree node:
+	  the host's boot flash, behind a mux that lends it to the BMC.
+	  Host power on is refused for the length of a job, which the BMC
+	  can only promise where it drives the host power level: not with
+	  a momentary power button (APP_HOST_POWER_PULSE).
+
+if APP_NOR
+
+config APP_NOR_SECTOR_SIZE
+	int "Bytes per sector of the flash"
+	default 4096
+	help
+	  What the flash erases at a time, a multiple of 256. One buffer
+	  of this size is the only copy of the image data the BMC holds.
+
+config APP_NOR_STACK_SIZE
+	int "NOR thread stack size"
+	default 2048
+
+endif
+
 config JTAG
 	bool "JTAG support"
 	depends on DT_HAS_WALLABMC_JTAG_GPIO_ENABLED

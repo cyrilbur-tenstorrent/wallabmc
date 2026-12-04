@@ -23,6 +23,7 @@ LOG_MODULE_REGISTER(wallabmc, LOG_LEVEL_INF);
 #include "power.h"
 #include "rtc.h"
 #include "sensors.h"
+#include "nor.h"
 #include "jtag.h"
 #include "console_logger.h"
 #include "console_bridge.h"
@@ -475,6 +476,12 @@ int main(void)
 	LOG_DBG("Reset init");
 	if (reset_init() < 0) {
 		LOG_ERR("Reset init failed");
+		fail_status = true;
+	}
+
+	LOG_DBG("NOR init");
+	if (nor_init() < 0) {
+		LOG_ERR("NOR init failed");
 		fail_status = true;
 	}
 
