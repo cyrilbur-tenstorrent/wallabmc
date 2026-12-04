@@ -36,3 +36,15 @@ west build -p always -b qemu_cortex_m3 -- -DEXTRA_CONF_FILE=scripts/qemu_redfish
 
 That image has no TLS, for which the machine has no room, and CI does
 not build it.
+
+[scripts/run_qemu_nor.py](../scripts/run_qemu_nor.py) writes the
+simulated flash through the writer's HTTP endpoints on that image, and
+reads the flash's bytes out of the machine's memory to check them:
+
+```
+scripts/run_qemu_nor.py build/zephyr/zephyr.elf
+```
+
+The run needs `qemu-system-arm`, and curl for its HTTP/2 checks. It
+takes a free port of this computer by itself, and `-v` prints the
+BMC's console at the end. CI does not run it.

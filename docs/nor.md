@@ -318,6 +318,19 @@ of it (2026-12-04): what follows is how the sources read.
 | Test | What it needs | What it covers | Does CI run it |
 | --- | --- | --- | --- |
 | [run_qemu_ci.py](../scripts/run_qemu_ci.py) | The `qemu_cortex_m3` image, `qemu-system-arm`, `telnet`, and this computer's port 5023 free | The jobs that need no image, from the shell, on the simulated flash: a probe, a hold with the mux lines read back, host power on refused meanwhile, an abort, and a probe refused with the host on | yes |
+| [run_qemu_nor.py](../scripts/run_qemu_nor.py) | A `qemu_cortex_m3` image with the Redfish server, `qemu-system-arm`, and curl for its HTTP/2 checks | The HTTP endpoints, over plain HTTP: images that are whole, in pieces, cut, aborted or turned down, with the simulated flash read out of the machine's memory and compared with what was sent; HTTP/2; the shell's `nor` commands; `nor-write.py` | no |
+
+To test a change to `src/nor.c` or to its handler in `src/redfish.c`
+without a board, run both QEMU tests. The image that CI builds has no
+HTTP server and does not build the handler; the second image, with the
+Redfish server over plain HTTP, does:
+
+```
+west build -p always -b qemu_cortex_m3
+scripts/run_qemu_ci.py build/zephyr/zephyr.elf
+west build -p always -b qemu_cortex_m3 -- -DEXTRA_CONF_FILE=scripts/qemu_redfish.conf
+scripts/run_qemu_nor.py build/zephyr/zephyr.elf
+```
 
 **What no test of the firmware covers.** Without a board the firmware
 runs on QEMU. Its simulated flash has no ID, always answers, never fails
