@@ -42,6 +42,9 @@ int host_power_state(void);
  * -EBUSY. Clearing never fails and may be done from another thread. Not
  * on a momentary-button board (-ENOTSUP): the button can be pressed
  * behind the BMC's back and its power-good input lags the press.
+ *
+ * It has one holder: a second borrower is refused (-EALREADY). Only the
+ * borrower that set it clears it: nothing here tells one from the next.
  */
 int host_power_lockout(bool lockout);
 

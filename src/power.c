@@ -806,6 +806,8 @@ int host_power_lockout(bool lockout)
 	/* A power off that failed has left rails up: that is not off */
 	if (host_power_state() != 0 || power_off_failed)
 		ret = -EPERM;
+	else if (power_locked_out)
+		ret = -EALREADY;
 	else
 		power_locked_out = true;
 
