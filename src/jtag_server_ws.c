@@ -14,6 +14,7 @@ LOG_MODULE_REGISTER(jtag_server_ws, LOG_LEVEL_INF);
 #include <zephyr/net/http/service.h>
 #include <zephyr/net/http/server.h>
 #include <zephyr/net/websocket.h>
+#include <ctype.h>
 #include <errno.h>
 #include <unistd.h>
 #include <sys/socket.h>
@@ -28,14 +29,23 @@ LOG_MODULE_REGISTER(jtag_server_ws, LOG_LEVEL_INF);
  */
 #define WS_RX_BUF_SIZE 32
 
+/*
+ * How long a send to a client may take: as long as a send() on the raw TCP
+ * port waits. The sender holds the jtag's lock meanwhile.
+ */
+#define WS_SEND_TIMEOUT_MS CONFIG_NET_SOCKET_MAX_SEND_WAIT
+
+/* One websocket endpoint per jtag, one client at a time */
 struct jtag_websocket {
-        /** Array for sockets used by the websocket service. */
-        struct zsock_pollfd fds[1];
+	char *path;
 	int jtag_nr;
 	struct jtag *jtag;
-};
 
-static struct jtag_websocket jtag_websocket;
+	const struct net_socket_service_desc *svc;
+	/** Array for sockets used by the websocket service. */
+	struct zsock_pollfd fds[1];
+	bool new_client;
+};
 
 static void ws_server_cb(struct net_socket_service_event *evt);
 
@@ -43,9 +53,9 @@ NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(jtag_ws_server, ws_server_cb, 1);
 
 static void ws_end_client_connection(struct jtag_websocket *ws)
 {
-	LOG_INF("Closing connection to #%d", ws->fds[0].fd);
+	LOG_INF("%s jtag: closing websocket #%d", ws->jtag->name, ws->fds[0].fd);
 
-	(void)net_socket_service_unregister(&jtag_ws_server);
+	(void)net_socket_service_unregister(ws->svc);
 	(void)websocket_unregister(ws->fds[0].fd);
 
 	ws->fds[0].fd = -1;
@@ -63,12 +73,13 @@ static ssize_t ws_send(struct jtag_websocket *ws, const void *buf, size_t size, 
 
 	while (copied < size) {
 		/*
-		 * Binary format should be used because we can't control what the jtag
+		 * Binary format should be used because we can't control what the host
 		 * sends, and text requires valid UTF-8 or the websocket connection gets
 		 * closed.
 		 */
 		ret = websocket_send_msg(ws->fds[0].fd, (uint8_t *)buf + copied, size - copied,
-					 WEBSOCKET_OPCODE_DATA_BINARY, false, true, block ? SYS_FOREVER_MS : 0);
+					 WEBSOCKET_OPCODE_DATA_BINARY, false, true,
+					 block ? WS_SEND_TIMEOUT_MS : 0);
 		if (ret < 0) {
 			if (errno == EAGAIN && !block)
 				return copied;
@@ -90,22 +101,27 @@ static ssize_t ws_send(struct jtag_websocket *ws, const void *buf, size_t size, 
 static ssize_t ws_recv(struct jtag_websocket *ws, void *buf, size_t size, bool block)
 {
 	ssize_t ret;
-	uint32_t message_type;
+	uint32_t message_type = 0;
 	uint64_t remaining;
 
 	ret = websocket_recv_msg(ws->fds[0].fd, buf, size,
 				&message_type, &remaining, block ? SYS_FOREVER_MS : 0);
 	if (ret < 0) {
 		LOG_DBG("Websocket client error %d", ret);
-		if (errno == EAGAIN && !block)
+		if (ret == -EAGAIN && !block)
 			return -EAGAIN;
 		ws_end_client_connection(ws);
-		return -errno;
-	} else if (ret == 0) {
+		return ret;
+	} else if (message_type & WEBSOCKET_FLAG_CLOSE) {
+		/* The status code in a CLOSE frame is not for the host */
 		LOG_DBG("Websocket client closed connection");
 		ws_end_client_connection(ws);
 		return 0;
 	}
+
+	/* Nor is what a PING or PONG frame carries */
+	if (message_type & (WEBSOCKET_FLAG_PING | WEBSOCKET_FLAG_PONG))
+		return -EAGAIN;
 
 	return ret;
 }
@@ -118,6 +134,9 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 	struct jtag_websocket *ws;
 	struct jtag *jtag;
 	int sock_error;
+	uint8_t replies[WS_RX_BUF_SIZE];
+	size_t nreplies = 0;
+	ssize_t rc;
 
 	ws = (struct jtag_websocket *)evt->user_data;
 	jtag = ws->jtag;
@@ -129,26 +148,22 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 		LOG_ERR("Websocket socket %d error (%d)", evt->event.fd, sock_error);
 
 		if (evt->event.fd == ws->fds[0].fd) {
-			return ws_end_client_connection(ws);
+			ws_end_client_connection(ws);
 		}
 
 		return;
 	}
 
-	if (!(evt->event.revents & ZSOCK_POLLIN))
+	if (!(evt->event.revents & ZSOCK_POLLIN)) {
 		return;
+	}
 
 	if (evt->event.fd != ws->fds[0].fd)
 		return;
 
-	ssize_t rc;
-
 	rc = ws_recv(ws, ws_recv_buf, sizeof(ws_recv_buf), false);
 	if (rc <= 0)
 		return;
-
-	uint8_t replies[WS_RX_BUF_SIZE];
-	size_t nreplies = 0;
 
 	for (int n = 0; n < rc; n++) {
 		unsigned char cmd = ws_recv_buf[n];
@@ -174,6 +189,7 @@ static void ws_server_cb(struct net_socket_service_event *evt)
 static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, void *user_data)
 {
 	struct jtag_websocket *ctx = user_data;
+	struct jtag *jtag = ctx->jtag;
 	int ret;
 
 	if (ws_socket < 0) {
@@ -185,25 +201,32 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 	if (ret < 0)
 		return ret;
 
-	if (!ctx->jtag)
+	if (!jtag) {
+		LOG_ERR("%s jtag: not registered to endpoint", jtag->name);
 		return -EIO;
-	if (ctx->fds[0].fd >= 0)
+	}
+	if (ctx->fds[0].fd >= 0) {
+		LOG_ERR("%s jtag: endpoint already in use", jtag->name);
 		return -EBUSY;
-	if (!jtag_port_claim(ctx->jtag))
+	}
+	if (!jtag_port_claim(ctx->jtag)) {
+		LOG_ERR("%s jtag: jtag port already in use", jtag->name);
 		return -EBUSY;
+	}
 
 	ctx->fds[0].fd = ws_socket;
 	ctx->fds[0].events = ZSOCK_POLLIN;
+	ctx->new_client = true;
 
-	ret = net_socket_service_register(&jtag_ws_server, ctx->fds,
+	ret = net_socket_service_register(ctx->svc, ctx->fds,
 					  ARRAY_SIZE(ctx->fds), ctx);
 	if (ret < 0) {
+		jtag_port_release(jtag);
 		LOG_ERR("Failed to register socket service, %d", ret);
-		jtag_port_release(ctx->jtag);
 		goto error;
 	}
 
-	LOG_INF("%s connected client", __func__);
+	LOG_INF("%s jtag: websocket client connected", jtag->name);
 
 	return 0;
 
@@ -216,30 +239,83 @@ error:
 	return ret;
 }
 
-static uint8_t ws_recv_buf_jtag_service[WS_RX_BUF_SIZE];
+/*
+ * Not sure how to size this, the http server docs example has 1024
+ * bytes, but 256 seems to be okay. Could it be possible that large
+ * ws packets fail? Would need to test a bulk send from the client
+ * end (paste into terminal or use wscat perhaps).
+ */
+#define WS_UPGRADE_BUF_SIZE 256
 
-struct http_resource_detail_websocket ws_res_detail_jtag_service = {
-	.common = {
-		.type = HTTP_RESOURCE_TYPE_WEBSOCKET,
+/*
+ * The socket service and the HTTP resource need a static definition per
+ * jtag, so they are generated from the devicetree: the node's
+ * dependency ordinal makes the names unique. The label ends the path,
+ * and jtag_bridge_ws_init() puts it in lower case.
+ */
+#define WS_ID(what, id) UTIL_CAT(jtag_ws_##what##_, id)
 
-		/* We need HTTP/1.1 GET method for upgrading */
-		.bitmask_of_supported_http_methods = BIT(HTTP_GET),
-	},
-	.cb = jtag_ws_http_cb,
-	.data_buffer = ws_recv_buf_jtag_service,
-	.data_buffer_len = sizeof(ws_recv_buf_jtag_service),
-	.user_data = &jtag_websocket,
+#define JTAG_WS_DEFINE(id, path_)						\
+	NET_SOCKET_SERVICE_SYNC_DEFINE_STATIC(WS_ID(svc, id), ws_server_cb, 1);	\
+	static struct jtag_websocket WS_ID(ctx, id) = {				\
+		.path = path_,							\
+		.svc = &WS_ID(svc, id),						\
+		.fds = { { .fd = -1 } },					\
+	};									\
+	static uint8_t WS_ID(buf, id)[WS_UPGRADE_BUF_SIZE];			\
+	static struct http_resource_detail_websocket WS_ID(detail, id) = {	\
+		.common = {							\
+			.type = HTTP_RESOURCE_TYPE_WEBSOCKET,			\
+										\
+			/* We need HTTP/1.1 GET method for upgrading */		\
+			.bitmask_of_supported_http_methods = BIT(HTTP_GET),	\
+		},								\
+		.cb = jtag_ws_http_cb,					\
+		.data_buffer = WS_ID(buf, id),					\
+		.data_buffer_len = sizeof(WS_ID(buf, id)),			\
+		.user_data = &WS_ID(ctx, id),					\
+	};									\
+	ALL_HTTP_RESOURCE_DEFINE(WS_ID(res, id), path_, &WS_ID(detail, id))
+
+#define JTAG_WS_PATH "/jtag/"
+
+#define JTAG_WS_NODE(node)							\
+	static char WS_ID(path, DT_DEP_ORD(node))[] =				\
+		JTAG_WS_PATH DT_PROP(node, label);				\
+	JTAG_WS_DEFINE(DT_DEP_ORD(node), WS_ID(path, DT_DEP_ORD(node)));
+
+DT_FOREACH_STATUS_OKAY(wallabmc_jtag_gpio, JTAG_WS_NODE)
+
+#define JTAG_WS_PTR(node) &WS_ID(ctx, DT_DEP_ORD(node)),
+
+static struct jtag_websocket *const wss[NJTAG] = {
+	DT_FOREACH_STATUS_OKAY(wallabmc_jtag_gpio, JTAG_WS_PTR)
 };
-ALL_HTTP_RESOURCE_DEFINE(jtag_ws, "/jtag/jtag",
-			 &ws_res_detail_jtag_service);
+
+const char *jtag_ws_path(const struct jtag *jtag)
+{
+	for (int i = 0; i < jtag_get_nr_enabled(); i++) {
+		if (wss[i]->jtag == jtag)
+			return wss[i]->path;
+	}
+	return NULL;
+}
 
 int jtag_server_ws_init(void)
 {
-	LOG_INF("Starting websocket server");
+	for (int i = 0; i < jtag_get_nr_enabled(); i++) {
+		struct jtag_websocket *ws = wss[i];
+		char *p;
 
-	memset(&jtag_websocket, 0, sizeof(jtag_websocket));
-	jtag_websocket.fds[0].fd = -1;
-	jtag_websocket.jtag = jtag_get_port(0);
+		/* Whatever the case of the label, the path is lower case */
+		for (p = ws->path + strlen(JTAG_WS_PATH); *p; p++)
+			*p = tolower((unsigned char)*p);
+
+		ws->fds[0].fd = -1;
+		ws->jtag = jtag_get_port(0);
+
+		LOG_INF("%s jtag: websocket at %s", ws->jtag->name, ws->path);
+	}
 
 	return 0;
 }
