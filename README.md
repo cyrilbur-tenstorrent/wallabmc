@@ -283,8 +283,9 @@ the image, offering the last one so that Enter uploads a new build of it,
 typed with Tab completion or picked from a tree of the directory typed so
 far, and uploads it with ``fw-upload.py`` for the BMC reboot to install.
 An endpoint's menu takes the terminal to the console, until Enter ~ .
-brings it back, or disconnects the endpoint's local client. q quits. It
-needs the ``websockets`` and ``textual`` packages:
+brings it back, disconnects the endpoint's local client, or arms the
+YMODEM sender with a file, picked as the image is. q quits. It needs the
+``websockets`` and ``textual`` packages:
 
 ```
 scripts/bmctl.py -k wallabmc.local.net
@@ -298,6 +299,14 @@ upward in that order, and the JTAG chains it lists on 7777 upward, the
 numbers of the BMC's own TCP ports; the first ports are at the top of the
 script. Host console input is paced by pings as above; BMC shell and JTAG
 input isn't.
+
+Armed, the YMODEM sender watches the host console for a receiver asking
+for a file, U-Boot's ``loady`` or lrzsz's ``rb`` on the host: once it has
+asked three times over at least two seconds with nothing else said, the
+sender sends it the file, at the UART's speed, and gives the console back
+to the terminal or the local client, which see the transfer's progress and
+nothing else of it; Ctrl-C aborts it. The sender stays armed for the next
+receiver until disarmed, so a build loads boot after boot.
 
 ### HTTPS certificates
 

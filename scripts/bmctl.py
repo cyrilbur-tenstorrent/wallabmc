@@ -14,9 +14,16 @@ firmware version, reboot and update.
 Up and Down select an endpoint or an action, through all the menus, and
 Enter opens the endpoint's menu, or runs the action after a confirmation.
 An endpoint's menu attaches the terminal to the console, Enter ~ . brings
-it back, or disconnects the endpoint's local client. Input to the host
-console is paced by pings, so that it is never far ahead of the BMC's
-UART: see ws-pipe.py, which connects a console to a pipeline.
+it back, arms the YMODEM sender with a file, or disconnects the endpoint's
+local client. Input to the host console is paced by pings, so that it is
+never far ahead of the BMC's UART: see ws-pipe.py, which connects a console
+to a pipeline.
+
+Armed, the YMODEM sender watches a host console for a receiver asking for
+a file, U-Boot's loady or lrzsz's rb on the host, sends it the file, and
+gives the console back to the terminal or the local client, which see
+nothing of the transfer but its progress; Ctrl-C aborts one. The sender
+stays armed for the next receiver, until disarmed.
 
 The firmware update asks for the image, offering the last one, typed with
 Tab completion or picked from a tree of the directory typed so far, and
@@ -38,6 +45,7 @@ import socket
 import ssl
 import sys
 import termios
+import time
 import tty
 import urllib.error
 import urllib.request
@@ -84,6 +92,186 @@ PROBE_TIMEOUT = 2  # seconds for the first pong before concluding they don't com
 PONG_TIMEOUT = 10  # seconds for a later pong before giving up on pacing
 REDFISH_TIMEOUT = 20  # seconds, a TLS handshake with the BMC takes several
 POLL = 5  # seconds between status polls
+
+# YMODEM, to a receiver on the host such as U-Boot's loady or lrzsz's rb
+SOH, STX, EOT, ACK, NAK, CAN = 1, 2, 4, 6, 0x15, 0x18
+ASKS = (ord("C"), NAK, ord("G"))  # how a receiver asks for a file: with CRC blocks, checksum ones or streaming
+YMODEM_ASKS = 3  # how many times a receiver asks, over at least YMODEM_ASKING seconds, before it is served
+YMODEM_ASKING = 2
+YMODEM_TIMEOUT = 10  # seconds for the receiver to answer a block before it is sent again
+YMODEM_RETRIES = 10
+
+
+def crc16_table():
+    table = []
+    for i in range(256):
+        crc = i << 8
+        for _ in range(8):
+            crc = (crc << 1) ^ 0x1021 if crc & 0x8000 else crc << 1
+        table.append(crc & 0xFFFF)
+    return table
+
+
+CRC16 = crc16_table()
+
+
+def crc16(data):
+    """CRC-16/XMODEM"""
+    crc = 0
+    for b in data:
+        crc = ((crc << 8) & 0xFFFF) ^ CRC16[(crc >> 8) ^ b]
+    return crc
+
+
+def kib(n):
+    return f"{n / 1024:.1f} KiB"
+
+
+class Ymodem:
+    """The sender of a file to a YMODEM receiver on the host, U-Boot's loady or lrzsz's rb.
+
+    armed() is the file to send, or None. A receiver asks for a file with
+    C, for blocks with a CRC, NAK, for a checksum, or G, for streaming
+    without an answer per block, every second or so until a sender starts:
+    ask() sees the asking in the host's output, and send() then does the
+    transfer on the websocket, which carries nothing else meanwhile; the
+    receiver's own progress report on the console is noise to it. Ctrl-C
+    from the terminal or the local client aborts.
+    """
+
+    def __init__(self, armed):
+        self.armed = armed
+        self.active = False
+        self.aborted = False
+        self.pending = bytearray()  # the host's bytes received and not yet looked at
+        self.asks = 0  # how many times the receiver has asked, with nothing else said
+        self.asking = None  # with which byte
+        self.since = 0  # when it first asked
+
+    def ask(self, chunk):
+        """The receiver's asking byte, once it has asked YMODEM_ASKS times over YMODEM_ASKING seconds, else None.
+
+        A chunk of the host's output that is nothing but the asking byte
+        counts, the first one also when the asking ends a line of
+        something else, the receiver's banner; anything else said starts
+        the count over. A line of ordinary output that ends in a C, say,
+        doesn't start a transfer alone.
+        """
+        line = chunk.rsplit(b"\n", 1)[-1].rsplit(b"\r", 1)[-1]
+        asking = line[-1] if line and line[-1] in ASKS and line.count(line[-1]) == len(line) else None
+        if self.active or asking is None or not self.armed() or asking != self.asking or len(line) != len(chunk):
+            self.asks = 0
+        if asking is None:
+            return None
+        if not self.asks:
+            self.asking = asking
+            self.since = time.monotonic()
+        self.asks += len(line)
+        if self.asks >= YMODEM_ASKS and time.monotonic() - self.since >= YMODEM_ASKING:
+            self.asks = 0
+            return asking
+        return None
+
+    def abort(self):
+        self.aborted = True
+
+    @staticmethod
+    def block(seq, data, crc):
+        head = bytes([STX if len(data) == 1024 else SOH, seq & 0xFF, 0xFF - (seq & 0xFF)])
+        tail = crc16(data).to_bytes(2, "big") if crc else bytes([sum(data) & 0xFF])
+        return head + data + tail
+
+    async def answer(self, ws):
+        """The receiver's next byte, None when none comes in time."""
+        while not self.pending:
+            try:
+                message = await asyncio.wait_for(ws.recv(), YMODEM_TIMEOUT)
+            except asyncio.TimeoutError:
+                return None
+            self.pending += message.encode("utf-8") if isinstance(message, str) else message
+        return self.pending.pop(0)
+
+    async def asked(self, ws):
+        """The receiver's next asking byte, None when it doesn't come."""
+        while (b := await self.answer(ws)) is not None:
+            if b in ASKS:
+                return b
+        return None
+
+    async def exchange(self, ws, block, wait=True, first=False):
+        """Send a block until the receiver ACKs it. None, or why it failed.
+
+        The receiver NAKs a damaged block, or asks again, for it to be
+        sent again. Not for the first block: a receiver asks over and over
+        until it has that, and an asking that crossed the block isn't a
+        request for it again.
+        """
+        for _ in range(YMODEM_RETRIES):
+            if self.aborted:
+                await ws.send(bytes([CAN] * 8 + [8] * 8))  # as lrzsz does: the backspaces tidy a terminal
+                return "aborted"
+            await ws.send(block)
+            if not wait:
+                return None
+            while (b := await self.answer(ws)) is not None:
+                if b == ACK:
+                    return None
+                if b == CAN:
+                    return "the receiver cancelled"
+                if b in (NAK, *ASKS) and not first:
+                    break  # sent again
+        return "no answer from the receiver"
+
+    async def send(self, ws, mode, report):
+        """Send the armed file to the receiver asking with mode. Returns the outcome, a line; report() gets the progress."""
+        path = self.armed()
+        name = os.path.basename(path)
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+            stat = os.stat(path)
+        except OSError as e:
+            return str(e)
+        self.active = True
+        self.aborted = False
+        self.pending.clear()
+        start = time.monotonic()
+        try:
+            # The receiver ACKs the file's header block, then asks again for its data
+            info = f"{name}\0{len(data)} {int(stat.st_mtime):o} {stat.st_mode & 0o777:o}".encode()
+            info = info.ljust(128 if len(info) <= 128 else 1024, b"\0")
+            failed = await self.exchange(ws, self.block(0, info, mode != NAK), first=True)
+            if failed:
+                return f"{name}: {failed}"
+            mode = await self.asked(ws)
+            if mode is None:
+                return f"{name}: the receiver didn't ask for the data"
+            crc = mode != NAK
+            streaming = mode == ord("G")
+            seq = 1
+            sent = 0
+            reported = 0
+            while sent < len(data):
+                size = 128 if len(data) - sent <= 128 else 1024
+                block = data[sent:sent + size].ljust(size, b"\x1a")
+                failed = await self.exchange(ws, self.block(seq, block, crc), wait=not streaming)
+                if failed:
+                    return f"{name}: {failed} after {kib(sent)}"
+                sent += len(block)
+                seq += 1
+                if time.monotonic() - reported > 0.5:
+                    reported = time.monotonic()
+                    report(f"{name}: {kib(min(sent, len(data)))} of {kib(len(data))}")
+            # EOT, which the receiver may NAK once, then its asking for the next
+            # file, which the empty header ends: lrzsz doesn't answer that
+            failed = await self.exchange(ws, bytes([EOT]))
+            if failed:
+                return f"{name}: {failed} after the last block"
+            if await self.asked(ws) is not None:
+                await ws.send(self.block(0, bytes(128), crc))
+            return f"sent {name}, {len(data)} bytes in {time.monotonic() - start:.0f} s"
+        finally:
+            self.active = False
 
 
 def nodelay(sock):
@@ -199,7 +387,7 @@ async def pong(ws, timeout):
         return False
 
 
-async def pump_in(ws, reader, escape, probe):
+async def pump_in(ws, reader, escape, probe, sender=None):
     """Send what is read from reader to the websocket, at most CHUNK bytes a frame.
 
     With escape, Enter ~ . ends the session like ssh. The ~ is held back
@@ -207,6 +395,8 @@ async def pump_in(ws, reader, escape, probe):
 
     probe is the task finding out whether to pace input by pings: each
     frame is then followed by a ping and the next waits for the pong.
+
+    While the sender has the websocket, input only aborts, with Ctrl-C.
     """
     esc = 0  # 0: normal, 1: after Enter, 2: after Enter ~ (the ~ is held)
     pace = None  # not known until the probe is done
@@ -215,6 +405,10 @@ async def pump_in(ws, reader, escape, probe):
             data = await reader.read(CHUNK)
             if not data:
                 return "eof"
+            if sender and sender.active:
+                if 3 in data:
+                    sender.abort()
+                continue
 
             out = bytearray()
             if escape:
@@ -247,26 +441,39 @@ async def pump_in(ws, reader, escape, probe):
         return "closed"
 
 
-async def pump_out(ws, write):
-    """Write what the websocket receives with write(bytes)."""
+async def pump_out(ws, write, sender=None, report=None):
+    """Write what the websocket receives with write(bytes), and serve the YMODEM receiver seen in it.
+
+    The sender's progress and outcome go to report(line, done).
+    """
     try:
         async for message in ws:
             if isinstance(message, str):
                 message = message.encode("utf-8")
             await write(message)
+            if sender and (mode := sender.ask(message)):
+                report(await sender.send(ws, mode, report), True)
+                if sender.pending:  # what the host said right after the transfer
+                    await write(bytes(sender.pending))
+                    sender.pending.clear()
     except (asyncio.CancelledError, websockets.exceptions.ConnectionClosed, ConnectionError):
         pass
     return "closed"
 
 
-async def bridge(ws, reader, write, pace, escape=False):
-    """Run a session until either side finishes. Returns how the input side ended."""
+async def bridge(ws, reader, write, pace, escape=False, armed=None, report=None):
+    """Run a session until either side finishes. Returns how the input side ended.
+
+    armed() is the file for a YMODEM receiver on the far side, when one is
+    armed, whose transfer report(line, done) hears about.
+    """
     if pace:
         probe = asyncio.create_task(pong(ws, PROBE_TIMEOUT))
     else:
         probe = asyncio.create_task(asyncio.sleep(0, result=False))
-    reading = asyncio.create_task(pump_in(ws, reader, escape, probe))
-    writing = asyncio.create_task(pump_out(ws, write))
+    sender = Ymodem(armed) if armed else None
+    reading = asyncio.create_task(pump_in(ws, reader, escape, probe, sender))
+    writing = asyncio.create_task(pump_out(ws, write, sender, report))
     await asyncio.wait({reading, writing}, return_when=asyncio.FIRST_COMPLETED)
     for task in (reading, writing, probe):
         task.cancel()
@@ -294,8 +501,12 @@ def raw_tty(fd):
     return old
 
 
-async def attach(bmc, path, pace):
+async def attach(bmc, path, pace, armed=None):
     """The terminal on a console websocket, until Enter ~ . or the BMC closes it."""
+    def report(line, done=False):
+        sys.stdout.write("\r\x1b[KYMODEM: " + line + ("\r\n" if done else ""))
+        sys.stdout.flush()
+
     old_tty = raw_tty(sys.stdin.fileno())
     # A reader on a copy of stdin, so that closing it leaves stdin open.
     # asyncio makes the copy non-blocking, which the terminal's stdin and
@@ -308,7 +519,7 @@ async def attach(bmc, path, pace):
     try:
         async with bmc.websocket(path) as ws:
             await bmc.auth(ws)
-            await bridge(ws, reader, stdout_write, pace, escape=True)
+            await bridge(ws, reader, stdout_write, pace, escape=True, armed=armed, report=report)
             if closed_by_bmc(ws):
                 return f"closed by the BMC (code {ws.close_code})"
             return None
@@ -372,14 +583,22 @@ class PathInput(Input):
 
 
 class ImageTree(DirectoryTree):
-    """Directories and .bin files, without the hidden ones."""
+    """Directories and the files with one of the suffixes, all files with none, without the hidden ones."""
+
+    def __init__(self, path, suffixes):
+        super().__init__(path)
+        self.suffixes = suffixes
 
     def filter_paths(self, paths):
-        return [p for p in paths if not p.name.startswith(".") and (p.is_dir() or p.suffix == ".bin")]
+        return [p for p in paths if not p.name.startswith(".")
+                and (p.is_dir() or not self.suffixes or p.suffix in self.suffixes)]
 
 
 class PickFile(ModalScreen[str]):
-    """A file: typed, with Tab completion, or picked from a tree of the typed directory. Escape gives None."""
+    """A file: typed, with Tab completion, or picked from a tree of the typed directory. Escape gives None.
+
+    The tree shows the files with one of the suffixes, or all of them.
+    """
 
     DEFAULT_CSS = """
     PickFile { align: center middle; }
@@ -389,16 +608,17 @@ class PickFile(ModalScreen[str]):
     """
     BINDINGS = [Binding("escape", "cancel", "Cancel")]
 
-    def __init__(self, question, value):
+    def __init__(self, question, value, suffixes=None):
         super().__init__()
         self.question = question
         self.value = value
+        self.suffixes = suffixes
 
     def compose(self) -> ComposeResult:
         with Vertical():
             yield Static(self.question)
             yield PathInput(value=self.value)
-            yield ImageTree(self.directory(self.value))
+            yield ImageTree(self.directory(self.value), self.suffixes)
 
     def directory(self, value):
         """The tree's root, the directory of the path typed so far, if there is one, else the current directory."""
@@ -509,6 +729,8 @@ class Bmctl(App):
         self.locks = {}  # endpoint name: its lock, one client at a time
         self.clients = {}  # endpoint name: the local client that has it
         self.writers = {}  # endpoint name: that client's writer, closed to disconnect it
+        self.ymodem = {}  # console name: the file its YMODEM sender is armed with
+        self.sent = ""  # the file last armed, offered for the next
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -529,6 +751,7 @@ class Bmctl(App):
         endpoints.border_title = "Endpoints"
         endpoints.add_columns("Endpoint", "Local socket")
         endpoints.add_column("State", key="state")
+        endpoints.add_column("YMODEM", key="ymodem")
         self.add_endpoint("BMC shell", BMC_SHELL, BMC_SHELL_PORT, "shell")  # the rest once the BMC lists them
         self.query_one("#host").border_title = "Host control"
         self.query_one("#bmc").border_title = "BMC control"
@@ -547,7 +770,7 @@ class Bmctl(App):
         self.endpoints[name] = (path, port, kind)
         self.locks[name] = asyncio.Lock()
         self.states[name] = ""
-        self.query_one("#endpoints").add_row(name, f"{LOCAL}:{port}", "", key=name)
+        self.query_one("#endpoints").add_row(name, f"{LOCAL}:{port}", "", "", key=name)
         self.run_worker(self.serve(name, path, port, kind == "console"), name=name)
 
     def set_state(self, name, state):
@@ -556,6 +779,12 @@ class Bmctl(App):
 
     def idle_state(self, name):
         return self.absent.get(name, "listening")
+
+    def set_ymodem(self, name, text=None):
+        """The YMODEM cell: text, or the armed file."""
+        if text is None:
+            text = f"armed: {os.path.basename(self.ymodem[name])}" if name in self.ymodem else ""
+        self.query_one("#endpoints").update_cell(name, "ymodem", text, update_width=True)
 
     # Status
 
@@ -679,7 +908,8 @@ class Bmctl(App):
         # The last image is offered, so Enter uploads the next build of it
         path = await self.push_screen(
             PickFile("Firmware image to upload, the build's zephyr.signed.bin: type it, Tab completes, "
-                     "or Down to the tree. Enter uploads, Escape cancels.", self.image), wait_for_dismiss=True)
+                     "or Down to the tree. Enter uploads, Escape cancels.", self.image, (".bin",)),
+            wait_for_dismiss=True)
         if path is None:
             return
         path = os.path.expanduser(path.strip())
@@ -700,11 +930,17 @@ class Bmctl(App):
             self.notify("Firmware uploaded, the BMC reboot installs it")
 
     async def do_endpoint(self, name):
-        """The endpoint's menu: attach the terminal, or disconnect the client."""
+        """The endpoint's menu: attach the terminal, arm or disarm the YMODEM sender, disconnect the client."""
         path, port, kind = self.endpoints[name]
         options = []
         if kind != "jtag":
             options.append(("attach", "Attach the terminal, Enter ~ . brings it back"))
+        if kind == "console":
+            if name in self.ymodem:
+                options.append(("arm", "Arm the YMODEM sender with another file"))
+                options.append(("disarm", f"Disarm the YMODEM sender, {os.path.basename(self.ymodem[name])}"))
+            else:
+                options.append(("arm", "Arm the YMODEM sender with a file"))
         if name in self.clients:
             options.append(("disconnect", f"Disconnect the client, {self.clients[name]}"))
         if kind == "jtag":
@@ -717,8 +953,27 @@ class Bmctl(App):
         choice = await self.push_screen(Choose(what, options), wait_for_dismiss=True)
         if choice == "attach":
             await self.do_attach(name)
+        elif choice == "arm":
+            await self.do_arm(name)
+        elif choice == "disarm":
+            del self.ymodem[name]
+            self.set_ymodem(name)
         elif choice == "disconnect" and name in self.writers:
             self.writers[name].close()  # the session ends as on the client's EOF
+
+    async def do_arm(self, name):
+        path = await self.push_screen(
+            PickFile(f"File for the YMODEM receiver on the {name}, U-Boot's loady or rb: type it, Tab completes, "
+                     "or Down to the tree. Enter arms, Escape cancels.", self.ymodem.get(name) or self.sent),
+            wait_for_dismiss=True)
+        if path is None:
+            return
+        path = os.path.expanduser(path.strip())
+        if not os.path.isfile(path):
+            self.notify(f"{path or 'no file'}: no such file", severity="error")
+            return
+        self.ymodem[name] = self.sent = path
+        self.set_ymodem(name)
 
     async def do_attach(self, name):
         path, port, kind = self.endpoints[name]
@@ -726,26 +981,28 @@ class Bmctl(App):
             self.notify(f"The {name} needs a terminal", severity="warning")
             return
         pace = kind == "console"
-        if pace:  # a host console, which keeps a history for a person to see
+        armed = None
+        if pace:  # a host console, which keeps a history for a person to see, and may run a YMODEM receiver
             path += "?history=1"
+            armed = lambda: self.ymodem.get(name)
         if name in self.clients:
             # The BMC gives a console to its latest client
             if not await self.confirm(f"{name} has a client, {self.clients[name]}, which would lose it. Attach anyway?"):
                 return
-            closed = await self.do_attach_session(name, path, pace)
+            closed = await self.do_attach_session(name, path, pace, armed)
         else:
             async with self.locks[name]:  # a local client arriving meanwhile waits
                 self.set_state(name, "attached")
-                closed = await self.do_attach_session(name, path, pace)
+                closed = await self.do_attach_session(name, path, pace, armed)
                 self.set_state(name, self.idle_state(name))
         if closed:
             self.notify(f"{name} {closed}", severity="warning")
 
-    async def do_attach_session(self, name, path, pace):
+    async def do_attach_session(self, name, path, pace, armed):
         with self.suspend():
             print(f"{name} of {self.bmc.host}, Enter ~ . to come back", flush=True)
             try:
-                return await attach(self.bmc, path, pace)
+                return await attach(self.bmc, path, pace, armed)
             except Exception as e:
                 return str(e)
 
@@ -783,7 +1040,15 @@ class Bmctl(App):
                             writer.write(data)
                             await writer.drain()
 
-                        how = await bridge(ws, reader, write, pace)
+                        def report(line, done=False):
+                            if done:
+                                self.notify(f"YMODEM: {line}")
+                                self.set_ymodem(name)
+                            else:
+                                self.set_ymodem(name, line)
+
+                        armed = (lambda: self.ymodem.get(name)) if pace else None
+                        how = await bridge(ws, reader, write, pace, armed=armed, report=report)
                         if how != "eof" and closed_by_bmc(ws):
                             self.notify(f"{name}: closed by the BMC (code {ws.close_code})", severity="warning")
                 except Exception as e:
