@@ -12,14 +12,16 @@ firmware version, reboot and update.
               nc 127.0.0.1 5001
 
 Up and Down select an endpoint or an action, through all the menus, and
-Enter takes the terminal to the selected console, or runs the action after
-a confirmation. Enter ~ . brings the terminal back from a console. Input to
-the host console is paced by pings, so that it is never far ahead of the
-BMC's UART: see ws-pipe.py, which connects a console to a pipeline. The
-firmware update asks for the image, offering the last one, typed with Tab
-completion or picked from a tree of the directory typed so far, and runs
-fw-upload.py from the same directory on it, with the terminal; the BMC
-reboot then installs it.
+Enter opens the endpoint's menu, or runs the action after a confirmation.
+An endpoint's menu attaches the terminal to the console, Enter ~ . brings
+it back, or disconnects the endpoint's local client. Input to the host
+console is paced by pings, so that it is never far ahead of the BMC's
+UART: see ws-pipe.py, which connects a console to a pipeline.
+
+The firmware update asks for the image, offering the last one, typed with
+Tab completion or picked from a tree of the directory typed so far, and
+runs fw-upload.py from the same directory on it, with the terminal; the
+BMC reboot then installs it.
 
 The admin password is -p, $WALLABMC_PASSWORD or prompted for. Requires the
 websockets package, version 14 or later, and textual.
@@ -422,6 +424,42 @@ class PickFile(ModalScreen[str]):
         self.dismiss(None)
 
 
+class Choose(ModalScreen[str]):
+    """One of the options, (key, label) each: Enter gives the key, Escape None."""
+
+    DEFAULT_CSS = """
+    Choose { align: center middle; }
+    Choose > Vertical { width: auto; height: auto; padding: 1 2; border: thick $primary; background: $surface; }
+    Choose Static { margin-bottom: 1; }
+    Choose DataTable { width: auto; height: auto; }
+    """
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, question, options):
+        super().__init__()
+        self.question = question
+        self.options = options
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self.question)
+            yield DataTable(cursor_type="row", show_header=False)
+
+    def on_mount(self):
+        table = self.query_one(DataTable)
+        table.add_column("Option")
+        for key, label in self.options:
+            table.add_row(label, key=key)
+        table.focus()
+
+    def on_data_table_row_selected(self, event):
+        event.stop()
+        self.dismiss(event.row_key.value)
+
+    def action_cancel(self):
+        self.dismiss(None)
+
+
 class Menu(DataTable):
     """A list to select from, which Up and Down leave at either end for the next or previous one."""
 
@@ -470,6 +508,7 @@ class Bmctl(App):
         self.image = ""  # the firmware image path, kept for the next update
         self.locks = {}  # endpoint name: its lock, one client at a time
         self.clients = {}  # endpoint name: the local client that has it
+        self.writers = {}  # endpoint name: that client's writer, closed to disconnect it
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -481,7 +520,7 @@ class Bmctl(App):
         with Vertical(id="bmc", classes="control"):
             yield Static("", id="bmc_state")
             yield Menu(id="bmc_actions", show_header=False)
-        yield Static("Up and Down select, Enter attaches to the console or does the action", id="hint")
+        yield Static("Up and Down select, Enter opens the endpoint's menu or does the action", id="hint")
         yield Footer()
 
     def on_mount(self):
@@ -600,7 +639,7 @@ class Bmctl(App):
         elif key == "fw_update":
             self.run_worker(self.do_fw_update())
         elif key in self.endpoints:
-            self.run_worker(self.do_attach(key))
+            self.run_worker(self.do_endpoint(key))
 
     async def confirm(self, question):
         return await self.push_screen(Confirm(question), wait_for_dismiss=True)
@@ -660,11 +699,29 @@ class Bmctl(App):
         else:
             self.notify("Firmware uploaded, the BMC reboot installs it")
 
+    async def do_endpoint(self, name):
+        """The endpoint's menu: attach the terminal, or disconnect the client."""
+        path, port, kind = self.endpoints[name]
+        options = []
+        if kind != "jtag":
+            options.append(("attach", "Attach the terminal, Enter ~ . brings it back"))
+        if name in self.clients:
+            options.append(("disconnect", f"Disconnect the client, {self.clients[name]}"))
+        if kind == "jtag":
+            what = f"{name} is for OpenOCD's remote_bitbang, on {LOCAL}:{port}"
+        else:
+            what = f"{name}, {path} on {LOCAL}:{port}"
+        if not options:
+            self.notify(what)
+            return
+        choice = await self.push_screen(Choose(what, options), wait_for_dismiss=True)
+        if choice == "attach":
+            await self.do_attach(name)
+        elif choice == "disconnect" and name in self.writers:
+            self.writers[name].close()  # the session ends as on the client's EOF
+
     async def do_attach(self, name):
         path, port, kind = self.endpoints[name]
-        if kind == "jtag":
-            self.notify(f"{name} is for OpenOCD's remote_bitbang, on {LOCAL}:{port}")
-            return
         if not sys.stdin.isatty():
             self.notify(f"The {name} needs a terminal", severity="warning")
             return
@@ -716,6 +773,7 @@ class Bmctl(App):
             nodelay(writer.get_extra_info("socket"))
             async with self.locks[name]:  # a second client waits for the first to finish
                 self.clients[name] = peer
+                self.writers[name] = writer
                 self.set_state(name, f"client {peer}")
                 try:
                     async with self.bmc.websocket(path) as ws:
@@ -737,6 +795,7 @@ class Bmctl(App):
                     except (ConnectionError, OSError):
                         pass
                     del self.clients[name]
+                    del self.writers[name]
                     self.set_state(name, self.idle_state(name))
 
         try:

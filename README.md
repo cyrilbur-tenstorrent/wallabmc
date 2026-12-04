@@ -276,14 +276,15 @@ host consoles, BMC shell and JTAG websockets out to local TCP ports, one
 client at a time, for a terminal program or OpenOCD's ``remote_bitbang``,
 and shows the host's power state and the BMC's firmware version from
 Redfish. Up and Down select through its menus, the endpoints, the host
-control and the BMC control, and Enter takes the terminal to the selected
-console, until Enter ~ . brings it back, or does the selected action: host
-power on, off, cycle or reset, or a BMC reboot, each after a confirmation,
-or a firmware update, which asks for the image, offering the last one so
-that Enter uploads a new build of it, typed with Tab completion or picked
-from a tree of the directory typed so far, and uploads it with
-``fw-upload.py`` for the BMC reboot to install. q quits. It needs the
-``websockets`` and ``textual`` packages:
+control and the BMC control, and Enter opens the selected endpoint's menu,
+or does the selected action: host power on, off, cycle or reset, or a BMC
+reboot, each after a confirmation, or a firmware update, which asks for
+the image, offering the last one so that Enter uploads a new build of it,
+typed with Tab completion or picked from a tree of the directory typed so
+far, and uploads it with ``fw-upload.py`` for the BMC reboot to install.
+An endpoint's menu takes the terminal to the console, until Enter ~ .
+brings it back, or disconnects the endpoint's local client. q quits. It
+needs the ``websockets`` and ``textual`` packages:
 
 ```
 scripts/bmctl.py -k wallabmc.local.net
