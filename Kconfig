@@ -632,6 +632,8 @@ config APP_NOR
 	default y
 	select FLASH
 	select CRC
+	select APP_HTTP_BULK_UPLOAD if REDFISH
+	select NET_CONTEXT_RCVBUF if REDFISH
 	imply FLASH_JESD216_API
 	help
 	  Write an image to the flash in the wallabmc,nor devicetree node:
@@ -639,6 +641,18 @@ config APP_NOR
 	  Host power on is refused for the length of a job, which the BMC
 	  can only promise where it drives the host power level: not with
 	  a momentary power button (APP_HOST_POWER_PULSE).
+
+	  The image is the body of an HTTP POST to /nor/write, which is
+	  part of the Redfish server and needs REDFISH: without it only
+	  the nor shell command is there, which also has the jobs that
+	  bring no image: a probe of the flash, a hold of its mux and the
+	  abort of a job.
+
+	  Over HTTPS a client must send the image in TLS records that fit
+	  MBEDTLS_SSL_IN_CONTENT_LEN, as scripts/nor-write.py does. A
+	  client that cannot bound its records, as a browser, sends the
+	  image in pieces, each a request with a Content-Range, as it does
+	  a firmware image. docs/nor.md describes the writer.
 
 if APP_NOR
 

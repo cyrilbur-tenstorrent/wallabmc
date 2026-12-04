@@ -18,6 +18,7 @@ WallaBMC is designed for embedded systems requiring BMC capabilities without the
 * **Persistent Configuration**: Settings stored across reboots
 * **Host Power Control**: Power on/off management for host systems
 * **Host Consoles**: Serial console access
+* **Boot Flash Writing**: Write an image to the host's boot flash over the network ([Writing the boot flash](#writing-the-boot-flash))
 
 ### Hardware Support
 
@@ -250,6 +251,32 @@ certificates](docs/https-certificates.md).
   over-temperature line) asserts, and, with a ``reset-gpio-1`` alias,
   hold the host in reset until the last rail is up; see
   [the bindings](dts/bindings/).
+* ``nor`` shows what the writer of the host's boot flash is doing,
+  probes the flash and stops a job; see
+  [Writing the boot flash](#writing-the-boot-flash).
+
+### Writing the boot flash
+
+On a board whose boot flash the BMC can reach, the
+BMC can write an image to it while the host is off.
+[nor-write.py](scripts/nor-write.py) sends the image and checks the
+result:
+
+```
+scripts/nor-write.py --insecure --password-file pw.txt <bmc> fw.bin
+```
+
+``<bmc>`` is the BMC's address or name, ``pw.txt`` a file that holds
+its admin password and ``fw.bin`` the image. ``--offset`` says where in
+the flash the image goes: at its start without it. ``--insecure``
+accepts the BMC's self-signed certificate. The BMC writes the sectors
+that differ from the image, reads each back, and refuses host power on
+until it is done. The tool's last line starts ``ok, crc32``.
+
+[The boot flash writer](docs/nor.md) has the rest: the ``nor`` shell
+commands, what the BMC does during a write, what a write that failed
+leaves in the flash, the HTTP endpoints, and how to test a change to
+the writer.
 
 ## Contributing
 

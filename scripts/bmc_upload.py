@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """
 What the tools that upload a blob to a WallaBMC share: fw-upload.py, for a
-firmware image.
+firmware image, and nor-write.py, for an image of the host's boot flash.
 
 The blob is POSTed over HTTP/1.1, written to the socket in pieces of chunk
 bytes. Over TLS each piece becomes one TLS record, so chunk bounds the record

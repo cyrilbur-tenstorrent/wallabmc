@@ -14,8 +14,10 @@
 
 #include <zephyr/kernel.h>
 #include <zephyr/net/net_ip.h>
+#include <zephyr/net/http/frame.h>
 #include <zephyr/net/http/server.h>
 #include <zephyr/net/http/service.h>
+#include <zephyr/net/socket.h>
 #include <zephyr/net/tls_credentials.h>
 #include <zephyr/data/json.h>
 #include <zephyr/drivers/gpio.h>
@@ -27,6 +29,8 @@
 #include <zephyr/dfu/flash_img.h>
 #include <zephyr/dfu/mcuboot.h>
 #endif
+#include <errno.h>
+#include <stdlib.h>
 #include <time.h>
 #include <stdio.h>
 #include <string.h>
@@ -43,6 +47,7 @@
 #include "git_sha.h"
 #include "https_cert.h"
 #include "console_logger.h"
+#include "nor.h"
 
 LOG_MODULE_REGISTER(redfish_app, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -3180,7 +3185,10 @@ REDFISH_HANDLER(update_service, "/redfish/v1/UpdateService",
 		true, /* require auth */
 		update_service_get_handler, NULL, NULL);
 
-/*** UpdateService HttpPushUri ***/
+#endif /* CONFIG_APP_MCUBOOT_UPDATE */
+
+#ifdef CONFIG_APP_HTTP_BULK_UPLOAD
+/*** What the handler of an upload reads from the request's headers ***/
 
 HTTP_SERVER_REGISTER_HEADER_CAPTURE(capture_content_length, "content-length");
 static size_t get_content_length(const struct http_client_ctx *client)
@@ -3254,6 +3262,28 @@ static int get_content_range(const struct http_client_ctx *client,
 
 	return -ENOENT;
 }
+
+/*
+ * The receive window of a connection that brings an image to a device
+ * that is slower than the sender. What has been sent and not yet taken
+ * waits in the receive buffer pool that all connections share. So such
+ * a connection gets a third of the pool, which is what the stack picks
+ * when it is left to choose, in place of the project's larger window:
+ * with that one a waiting image leaves the pool short, and the frames of
+ * other connections are dropped. Never less than a full frame's worth,
+ * though: a sender waits for a window that is smaller than a segment to
+ * grow.
+ */
+#ifdef CONFIG_NET_BUF_FIXED_DATA_SIZE
+#define UPLOAD_RX_POOL	(CONFIG_NET_BUF_RX_COUNT * CONFIG_NET_BUF_DATA_SIZE)
+#else
+#define UPLOAD_RX_POOL	CONFIG_NET_PKT_BUF_RX_DATA_POOL_SIZE
+#endif
+#define UPLOAD_RCVBUF	CLAMP(UPLOAD_RX_POOL / 3, 1500, UINT16_MAX)
+#endif /* CONFIG_APP_HTTP_BULK_UPLOAD */
+
+#ifdef CONFIG_APP_MCUBOOT_UPDATE
+/*** UpdateService HttpPushUri ***/
 
 /* POST UPDATE_SERVICE_PUSH_URI */
 static int update_service_upload_post_handler(struct http_client_ctx *client,
@@ -3508,3 +3538,512 @@ static struct http_resource_detail_static redfish_metadata_xml_gz_resource_detai
 
 ALL_HTTP_RESOURCE_DEFINE(redfish_metadata_xml_gz_resource, "/redfish/v1/$metadata",
 			 &redfish_metadata_xml_gz_resource_detail);
+
+#ifdef CONFIG_APP_NOR
+/*** /nor: boot flash writes; not Redfish ***/
+
+struct nor_json_status {
+	const char *flash;
+	const char *state;
+	bool stalled;
+	bool host_off;
+	uint64_t size;
+	uint64_t done;
+	uint64_t flash_size;
+	const char *result;
+	const char *error;
+	const char *crc32;
+	uint64_t offset;
+	const char *flash_id;
+	uint64_t sectors_written;
+	uint64_t sectors_unchanged;
+};
+static const struct json_obj_descr nor_status_descr[] = {
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, flash, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, state, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, stalled, JSON_TOK_TRUE),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, host_off, JSON_TOK_TRUE),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, size, JSON_TOK_UINT64),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, done, JSON_TOK_UINT64),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, flash_size, JSON_TOK_UINT64),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, result, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, error, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, crc32, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, offset, JSON_TOK_UINT64),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, flash_id, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, sectors_written, JSON_TOK_UINT64),
+	JSON_OBJ_DESCR_PRIM(struct nor_json_status, sectors_unchanged, JSON_TOK_UINT64),
+};
+
+/* The flash and its latest job into st, and as JSON into user_data */
+static int nor_status_encode(struct http_resource_user_data *user_data, struct nor_status *st)
+{
+	char id[9] = "";
+	char crc32[9];
+
+	nor_get_status(st);
+	if (st->have_id) {
+		snprintf(id, sizeof(id), "%02x %02x %02x", st->id[0], st->id[1], st->id[2]);
+	}
+	snprintf(crc32, sizeof(crc32), "%08x", st->crc32);
+
+	struct nor_json_status status = {
+		.flash = st->name,
+		.state = st->state_name,
+		.stalled = st->stalled,
+		.host_off = host_power_state() == 0,
+		.size = st->size,
+		.done = st->done,
+		.flash_size = st->flash_size,
+		.result = st->result < 0 ? "failed" : st->result == 0 ? "ok" : "none",
+		.error = st->result < 0 ? st->error : "",
+		.crc32 = crc32,
+		.offset = st->offset,
+		.flash_id = id,
+		.sectors_written = st->written,
+		.sectors_unchanged = st->unchanged,
+	};
+
+	return json_obj_encode(nor_status_descr, ARRAY_SIZE(nor_status_descr),
+			       &status, user_data_json_append, user_data);
+}
+
+/* GET /nor */
+static int nor_get_handler(struct http_resource_user_data *user_data)
+{
+	struct nor_status st;
+	int ret;
+
+	ret = nor_status_encode(user_data, &st);
+	if (ret < 0) {
+		LOG_ERR("Failed to encode NOR status: %d", ret);
+		return HTTP_500_INTERNAL_SERVER_ERROR;
+	}
+
+	return 0;
+}
+
+REDFISH_HANDLER(nor, "/nor",
+		true, /* require auth */
+		nor_get_handler, NULL, NULL);
+
+/* What a write that could not start is answered with */
+static int nor_start_status(int err)
+{
+	switch (err) {
+	case -EALREADY:
+	case -EPERM:
+		return HTTP_409_CONFLICT;
+	case -EBUSY:
+	case -ENODEV:
+		return HTTP_503_SERVICE_UNAVAILABLE;
+	default:
+		return HTTP_400_BAD_REQUEST;
+	}
+}
+
+/*
+ * POST /nor/write[?offset=N]: the image is the body of the request, as a
+ * firmware image is that of a push to the UpdateService, and goes into
+ * the flash at byte N as it arrives. As a firmware image it can also
+ * come in pieces, each a request with a Content-Range, "bytes
+ * first-last/total", in order and each with the same N. A request
+ * without one, or with one that starts at 0, starts a write. Any other
+ * must be the next piece of the write that is under way: the flash
+ * writer knows where that stands, and nothing of it is kept here
+ * between two requests.
+ *
+ * This is the HTTP server's thread, and it sleeps while the flash is
+ * busy with what it has: for the milliseconds a sector takes, for five
+ * seconds at most where the flash stops taking data, and for three at
+ * most where a write in pieces is given up for a new image. The server
+ * answers nobody else for that long.
+ *
+ * 204: the piece is taken and the next one is expected. Every other
+ * answer but a 401 has the status of GET /nor as its body. 200: the
+ * flash has the image, every sector of it read back. 202: the BMC has
+ * the image and the flash is slow with the last of it; GET /nor says
+ * how that ends. Any other answer: the flash does not have the image,
+ * and where a job had started the body's "error" says why. Such an
+ * answer does not wait for the rest of the body: the server cannot end
+ * an answer before the request has ended, so the connection is closed
+ * behind it.
+ */
+static struct {
+	const struct http_client_ctx *client;	/* whose request this is */
+	int stream;	/* its HTTP/2 stream, 0 over HTTP/1 */
+	bool active;	/* a write of this resource's takes the body */
+	bool answered;	/* the request has its answer */
+	bool piece;	/* the body is one piece of the image */
+	size_t left;	/* bytes of the body that have not come yet */
+} nor_upload;
+
+/*
+ * A sender that waits in its request for the write to end must learn
+ * how it went before a job from the shell can follow that write. It
+ * does where the server's thread is cooperative: the nor thread's
+ * wake-up runs it at once. Zephyr gives its HTTP server's thread the
+ * kind of priority that the network's traffic class threads have:
+ * cooperative with NET_TC_THREAD_COOPERATIVE, and without it the lowest
+ * preemptible one, no higher than the nor thread's. A write in pieces
+ * can end between two requests, as when no piece comes for a minute:
+ * the next piece is then answered 409, with the status as it is by
+ * then.
+ */
+BUILD_ASSERT(IS_ENABLED(CONFIG_NET_TC_THREAD_COOPERATIVE),
+	     "the /nor/write handler needs a cooperative HTTP server thread");
+
+/*
+ * The N of "?offset=N", and 0 without a query: a decimal number with no
+ * leading zero, or a hexadecimal one behind 0x. Nothing else is a query.
+ */
+static bool nor_query_offset(const char *query, uint32_t *offset)
+{
+	unsigned long long val;
+	const char *num;
+	char *end;
+
+	*offset = 0;
+	if (query == NULL) {
+		return true;
+	}
+
+	if (strncmp(query, "?offset=", strlen("?offset=")) != 0) {
+		return false;
+	}
+
+	/*
+	 * A digit first: strtoull() would take a sign. And a 0 only alone or
+	 * before an x: it would take 010 for octal, and 0X as well as 0x.
+	 */
+	num = query + strlen("?offset=");
+	if (!isdigit((unsigned char)num[0]) ||
+	    (num[0] == '0' && num[1] != '\0' && num[1] != 'x')) {
+		return false;
+	}
+
+	val = strtoull(num, &end, 0);
+	if (*end != '\0') {
+		return false;
+	}
+	/* More than any flash has is still a number: the job turns it down */
+	*offset = MIN(val, UINT32_MAX);
+
+	return true;
+}
+
+/*
+ * The request has the answer that is in response_ctx. One that turns
+ * the image down before its body has ended would hold the connection,
+ * and with it this resource, until the client sends more or the server
+ * loses patience: a client that waits for a word before it sends its
+ * body, as curl does with a large one, sends nothing. So the connection
+ * is closed for reading, which the server takes for the client's end.
+ */
+static int nor_upload_answered(struct http_client_ctx *client,
+			       enum http_transaction_status status,
+			       const struct http_response_ctx *response_ctx)
+{
+	nor_upload.answered = true;
+	if (response_ctx->status >= HTTP_400_BAD_REQUEST &&
+	    status != HTTP_SERVER_REQUEST_DATA_FINAL) {
+		(void)zsock_shutdown(client->fd, ZSOCK_SHUT_RD);
+	}
+
+	return 0;
+}
+
+/*
+ * Answer with the status of the flash. code 0: the flash has the image;
+ * 500: the job has failed, and its error may make that another code.
+ */
+static int nor_upload_answer(struct http_client_ctx *client,
+			     enum http_transaction_status status,
+			     struct http_response_ctx *response_ctx, int code)
+{
+	static const struct http_header headers[] = {
+		{ .name = "content-type", .value = "application/json" },
+		{ .name = "cache-control", .value = "no-cache" },
+	};
+	/* Static: the server sends it once this handler has returned */
+	static uint8_t buf[384];
+	static struct http_resource_user_data body = {
+		.data_buffer = buf,
+		.size = sizeof(buf),
+	};
+	struct nor_status st;
+
+	body.data_len = 0;
+	if (nor_status_encode(&body, &st) < 0) {
+		LOG_ERR("Failed to encode NOR status");
+		body.data_len = 0;
+	}
+
+	if (code == 0) {
+		/* nor_write_data() said 1: the job is over, and it ended well */
+		code = HTTP_200_OK;
+	}
+	if (code == HTTP_500_INTERNAL_SERVER_ERROR && st.result == -EFBIG) {
+		/* The image does not fit the flash at its offset */
+		code = HTTP_413_PAYLOAD_TOO_LARGE;
+	}
+
+	response_ctx->status = code;
+	response_ctx->headers = headers;
+	response_ctx->header_count = ARRAY_SIZE(headers);
+	response_ctx->body = body.data_buffer;
+	response_ctx->body_len = body.data_len;
+	/*
+	 * Without final_chunk: where the request has ended, the server
+	 * calls once more and that call ends the answer. Over HTTP/2 an
+	 * answer whose body ends the stream itself is never followed by
+	 * HTTP_SERVER_TRANSACTION_COMPLETE, and the resource stays with
+	 * the connection for as long as that is open.
+	 */
+
+	return nor_upload_answered(client, status, response_ctx);
+}
+
+/*
+ * A write that was told that no more comes gives the flash back within
+ * a moment: wait for that, so that the write which follows it can start
+ */
+static void nor_wait_idle(void)
+{
+	struct nor_status st;
+
+	for (int i = 0; i < 30; i++) {
+		nor_get_status(&st);
+		if (st.state == NOR_IDLE) {
+			break;
+		}
+		k_msleep(100);
+	}
+}
+
+static int nor_write_handler(struct http_client_ctx *client,
+			     enum http_transaction_status status,
+			     const struct http_request_ctx *request_ctx,
+			     struct http_response_ctx *response_ctx,
+			     void *user_data)
+{
+	int stream = client->current_stream != NULL ? client->current_stream->stream_id : 0;
+	bool over = status == HTTP_SERVER_TRANSACTION_ABORTED ||
+		    status == HTTP_SERVER_TRANSACTION_COMPLETE;
+	bool first = !over && request_ctx->headers_status != HTTP_HEADER_STATUS_NONE;
+	/*
+	 * Over HTTP/2 a HEADERS frame can end the request as well: one that
+	 * has no body, or trailers. The server calls twice for such a frame,
+	 * with its headers and then for the end of the request, and between
+	 * the two it answers 200 itself if the first call left the request
+	 * without an answer. So the first of the two is the last that can
+	 * answer.
+	 */
+	bool last = status == HTTP_SERVER_REQUEST_DATA_FINAL ||
+		    (stream != 0 && client->current_frame.type == HTTP2_HEADERS_FRAME &&
+		     (client->current_frame.flags & HTTP2_FLAG_END_STREAM) != 0);
+	int ret;
+
+	ARG_UNUSED(user_data);
+
+	/*
+	 * The server lets one client at a time start a request here, and
+	 * the login is checked where a request starts. But it also hands on
+	 * the body of a PUT or a PATCH that comes with "Upgrade: h2c", after
+	 * it has answered that request 405 itself and without a look at who
+	 * holds the resource. So a call that starts no request belongs to
+	 * the upload only if it comes from the upload's client: another
+	 * sender has passed no login, and must neither get its bytes into
+	 * the image nor end the upload.
+	 */
+	if (!first && client != nor_upload.client) {
+		return over ? 0 : -ENOTCONN;
+	}
+
+	if (over) {
+		if (nor_upload.active) {
+			/* The client went away */
+			nor_write_end();
+		}
+		memset(&nor_upload, 0, sizeof(nor_upload));
+		return 0;
+	}
+
+	/*
+	 * Headers come with the first call of a request. Over HTTP/2 they
+	 * come again: with every piece of a request that began as HTTP/1.1
+	 * and was upgraded, and as trailers. Those are of the stream that
+	 * this request is known by, and are no new request.
+	 */
+	if (first && stream != 0 && stream == nor_upload.stream &&
+	    client == nor_upload.client && (nor_upload.active || nor_upload.answered)) {
+		first = false;
+	}
+
+	if (first) {
+		size_t at = 0, end = 0, total = 0;
+		uint32_t size, start, next, offset;
+		int rcvbuf = UPLOAD_RCVBUF;
+		size_t length;
+
+		/*
+		 * An upload before this one that got neither of the calls
+		 * above is over as well: the server makes none for an HTTP/2
+		 * stream that the client resets.
+		 */
+		if (nor_upload.active) {
+			nor_write_end();
+		}
+		memset(&nor_upload, 0, sizeof(nor_upload));
+		nor_upload.client = client;
+		nor_upload.stream = stream;
+
+		if (validate_auth(client) < 0) {
+			LOG_ERR("Failed to authenticate");
+			set_unauth_response(client, response_ctx);
+			return nor_upload_answered(client, status, response_ctx);
+		}
+
+		if (!nor_query_offset(strchr(client->url_buffer, '?'), &offset)) {
+			LOG_ERR("NOR write: Bad query");
+			return nor_upload_answer(client, status, response_ctx,
+						 HTTP_400_BAD_REQUEST);
+		}
+
+		/*
+		 * A piece whose Content-Range the server did not keep would
+		 * be written to the flash as an image of its own. The server
+		 * drops a header that finds no slot or no room, or whose
+		 * value is too long for it, and does not say which header
+		 * that was.
+		 */
+		if (request_ctx->headers_status == HTTP_HEADER_STATUS_DROPPED) {
+			LOG_ERR("NOR write: Header dropped, longer than %d characters? "
+				"It may be a Content-Range",
+				CONFIG_HTTP_SERVER_MAX_HEADER_LEN - 1);
+			return nor_upload_answer(client, status, response_ctx,
+						 HTTP_400_BAD_REQUEST);
+		}
+
+		length = get_content_length(client);
+		if (length == 0) {
+			LOG_ERR("NOR write: No content-length");
+			return nor_upload_answer(client, status, response_ctx,
+						 HTTP_411_LENGTH_REQUIRED);
+		}
+
+		ret = get_content_range(client, &at, &end, &total);
+		if (ret == -EINVAL) {
+			LOG_ERR("NOR write: Bad content-range");
+			return nor_upload_answer(client, status, response_ctx,
+						 HTTP_416_RANGE_NOT_SATISFIABLE);
+		}
+		nor_upload.piece = ret == 0;
+		if (nor_upload.piece && length != end - at + 1) {
+			LOG_ERR("NOR write: Content-range does not match the content-length");
+			return nor_upload_answer(client, status, response_ctx,
+						 HTTP_400_BAD_REQUEST);
+		}
+
+		if (nor_upload.piece && at != 0) {
+			/* The next piece of the write that is under way, or of none */
+			if (nor_write_next(&size, &start, &next) < 0 || size != total ||
+			    start != offset || next != at) {
+				LOG_ERR("NOR write: Piece at %zu of %zu out of order", at, total);
+				return nor_upload_answer(client, status, response_ctx,
+							 HTTP_409_CONFLICT);
+			}
+		} else {
+			/*
+			 * A new image. One in pieces that is under way is
+			 * given up for it, as the UpdateService gives up a
+			 * firmware image: its sender may be gone for good.
+			 */
+			if (nor_write_next(&size, &start, &next) == 0) {
+				LOG_WRN("NOR write: Given up at %u of %u bytes", next, size);
+				nor_write_end();
+				nor_wait_idle();
+			}
+
+			/* More than any flash has is still more than this one has */
+			ret = nor_write_start(MIN(nor_upload.piece ? total : length, UINT32_MAX),
+					      offset);
+			if (ret < 0) {
+				return nor_upload_answer(client, status, response_ctx,
+							 nor_start_status(ret));
+			}
+		}
+		nor_upload.active = true;
+		nor_upload.left = length;
+		/*
+		 * The image must not fill the pool while the flash is busy.
+		 * Only Zephyr's own TCP keeps what it receives there.
+		 */
+		if (!IS_ENABLED(CONFIG_NET_SOCKETS_OFFLOAD) &&
+		    zsock_setsockopt(client->fd, ZSOCK_SOL_SOCKET, ZSOCK_SO_RCVBUF,
+				     &rcvbuf, sizeof(rcvbuf)) < 0) {
+			LOG_WRN("NOR write: receive window not set (err=%d)", -errno);
+		}
+	} else if (nor_upload.answered) {
+		/*
+		 * The request goes on behind its answer. Its end ends the
+		 * answer; more of its body ends the connection, and
+		 * -ENOTCONN is the error the server does not log.
+		 */
+		if (status == HTTP_SERVER_REQUEST_DATA_FINAL) {
+			response_ctx->final_chunk = true;
+			return 0;
+		}
+		/* Trailers bring no data, and the end of the request follows */
+		return request_ctx->data_len > 0 ? -ENOTCONN : 0;
+	} else if (!nor_upload.active) {
+		return -ENOTCONN;
+	}
+
+	if (request_ctx->data_len > nor_upload.left) {
+		/* The body is longer than it said */
+		ret = -EMSGSIZE;
+	} else {
+		nor_upload.left -= request_ctx->data_len;
+		ret = nor_write_data(request_ctx->data, request_ctx->data_len);
+	}
+	if (ret == 1) {
+		/* At once: an HTTP/2 client may end its body in a frame of its own */
+		nor_upload.active = false;
+		return nor_upload_answer(client, status, response_ctx, 0);
+	}
+	if (ret == -EINPROGRESS) {
+		/* The flash is slow with the last of it: GET /nor says how it ends */
+		nor_upload.active = false;
+		return nor_upload_answer(client, status, response_ctx, HTTP_202_ACCEPTED);
+	}
+	if (ret == 0 && nor_upload.piece && nor_upload.left == 0) {
+		/*
+		 * The flash writer has the piece, and waits for the next
+		 * one. At once, as above.
+		 */
+		nor_upload.active = false;
+		response_ctx->status = HTTP_204_NO_CONTENT;
+		return nor_upload_answered(client, status, response_ctx);
+	}
+	if (ret == 0 && last) {
+		/* The body was shorter than it said */
+		ret = -EMSGSIZE;
+	}
+	if (ret < 0) {
+		/* Whatever stopped the write, this sender has no more for it */
+		nor_write_end();
+		nor_upload.active = false;
+		return nor_upload_answer(client, status, response_ctx,
+					 ret == -ETIMEDOUT ? HTTP_503_SERVICE_UNAVAILABLE :
+					 ret == -EMSGSIZE ? HTTP_400_BAD_REQUEST :
+					 HTTP_500_INTERNAL_SERVER_ERROR);
+	}
+
+	return 0;
+}
+
+REDFISH_HANDLER_RAW(nor_write, "/nor/write",
+		    BIT(HTTP_POST), NULL,
+		    nor_write_handler);
+#endif /* CONFIG_APP_NOR */
