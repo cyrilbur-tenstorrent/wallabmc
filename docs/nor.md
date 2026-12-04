@@ -365,3 +365,9 @@ takes the firmware through an ID and its capacity check, a 4 KiB sector,
 an offset beyond 4 KiB or an upload over HTTPS. No test takes it through
 an ID that is turned down, a flash that does not answer, a driver error,
 a read-back that differs or a driver that does not return.
+
+An earlier form of the writer, with the same per-sector logic behind
+another interface, met two of these on a NUCLEO-F756ZG with a W25Q128
+module that stood in for the SLT (2026-11-27 and 2026-11-30): sectors
+that did not read back as written, and a flash driver that had given up
+on its controller. [nor-nucleo.md](nor-nucleo.md) has that bench.
