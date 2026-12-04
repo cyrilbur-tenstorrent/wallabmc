@@ -67,11 +67,20 @@ int jtag_get_nr_enabled(void)
 	return nr_jtag_enabled;
 }
 
+/* The nth served chain */
 struct jtag *jtag_get_port(unsigned n)
 {
 	if (n >= nr_jtag_enabled)
 		return NULL;
 	return jtags_enabled[n];
+}
+
+/* The nth node in the devicetree, served or not */
+struct jtag *jtag_get_node(unsigned n)
+{
+	if (n >= NJTAG)
+		return NULL;
+	return &jtags[n];
 }
 
 bool jtag_port_claim(struct jtag *jtag)

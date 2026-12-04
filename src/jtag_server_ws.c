@@ -201,8 +201,8 @@ static int jtag_ws_http_cb(int ws_socket, struct http_request_ctx *request_ctx, 
 	if (ret < 0)
 		return ret;
 
-	if (!jtag) {
-		LOG_ERR("%s jtag: not registered to endpoint", jtag->name);
+	if (!jtag->enabled) {
+		LOG_ERR("%s jtag: chain not served", jtag->name);
 		return -EIO;
 	}
 	if (ctx->fds[0].fd >= 0) {
@@ -294,7 +294,7 @@ static struct jtag_websocket *const wss[NJTAG] = {
 
 const char *jtag_ws_path(const struct jtag *jtag)
 {
-	for (int i = 0; i < jtag_get_nr_enabled(); i++) {
+	for (int i = 0; i < NJTAG; i++) {
 		if (wss[i]->jtag == jtag)
 			return wss[i]->path;
 	}
@@ -303,7 +303,7 @@ const char *jtag_ws_path(const struct jtag *jtag)
 
 int jtag_server_ws_init(void)
 {
-	for (int i = 0; i < jtag_get_nr_enabled(); i++) {
+	for (int i = 0; i < NJTAG; i++) {
 		struct jtag_websocket *ws = wss[i];
 		char *p;
 
@@ -312,9 +312,11 @@ int jtag_server_ws_init(void)
 			*p = tolower((unsigned char)*p);
 
 		ws->fds[0].fd = -1;
-		ws->jtag = jtag_get_port(0);
+		/* The websockets and the chains are both in devicetree order */
+		ws->jtag = jtag_get_node(i);
 
-		LOG_INF("%s jtag: websocket at %s", ws->jtag->name, ws->path);
+		if (ws->jtag->enabled)
+			LOG_INF("%s jtag: websocket at %s", ws->jtag->name, ws->path);
 	}
 
 	return 0;
