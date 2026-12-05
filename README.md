@@ -282,6 +282,22 @@ cat commands.txt | scripts/ws-pipe.py -k wss://wallabmc.local.net/console/host
 The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for. The BMC shell
 websocket doesn't answer pings, so input to it isn't paced.
 
+### wallabmctl
+
+``scripts/wallabmctl.py`` is a terminal UI for a BMC and its host. It can do
+some status and control functions via the redfish APIs, and it brings the
+host consoles, BMC shell and JTAG websockets to local TCP ports. Terminal
+emulators, ymodem, and OpenOCD, etc can then attach to and get secure
+channels.
+
+```
+scripts/wallabmctl.py -k -p <password> wallabmc.local.net
+openocd -c 'set BMC 127.0.0.1' -f boards/tenstorrent/common/openocd/ascalon-bmc.cfg
+nc 127.0.0.1 5001
+```
+
+The password is ``-p``, ``$WALLABMC_PASSWORD`` or prompted for.
+
 ### HTTPS certificates
 
 With ``CONFIG_APP_HTTPS`` each BMC generates its own HTTPS key on first boot
