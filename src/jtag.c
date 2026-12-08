@@ -177,7 +177,12 @@ static void jtag_set_pins(struct jtag *jtag, uint8_t pins)
 	int tck = !!(pins & 0x04);
 
 	/*
-	 * If JTAG pins are on the same GPIO port, they can be set atomically.
+	 * If JTAG pins are on the same GPIO port, they are written together:
+	 * the ones to set with one write, the ones to clear with another. Not
+	 * with gpio_port_set_masked_raw(): on STM32 that reads the port's
+	 * output register and writes it back, which undoes what another thread
+	 * or an interrupt has changed on a neighbouring pin in between (the
+	 * P550 has ATXPSON on the port of TMS and TDI).
 	 * It seems TCK should probably not be set at the same time though.
 	 */
 	if (jtag->tms.port == jtag->tdi.port) {
@@ -195,7 +200,8 @@ static void jtag_set_pins(struct jtag *jtag, uint8_t pins)
 		if (tdi)
 			val |= BIT(jtag->tdi.pin);
 
-		gpio_port_set_masked_raw(jtag->tms.port, mask, val);
+		gpio_port_set_bits_raw(jtag->tms.port, val);
+		gpio_port_clear_bits_raw(jtag->tms.port, mask & ~val);
 	} else {
 		gpio_pin_set_dt(&jtag->tms, tms);
 		gpio_pin_set_dt(&jtag->tdi, tdi);
