@@ -121,6 +121,9 @@ YMODEM_ASKING = 2
 YMODEM_TIMEOUT = 1  # second for the receiver to answer a block, once the block has gone out of the UART, before it is sent again
 YMODEM_RAW_TIMEOUT = 3  # seconds for the same on a raw TCP port, where no pong says the block has gone: 1 KiB takes 1.1 s at 9600 baud
 YMODEM_RETRIES = 10  # times a block is sent with no ACK before giving up; an ACK resets the count, so it is per block
+# seconds for the receiver to ask for the data once it has ACKed the header: U-Boot's loady asks
+# only when its own 2 s wait for a block has run out, and after 2 s more of silence
+YMODEM_ASK_TIMEOUT = 10
 # A streaming (G) send puts out this much between the pongs that keep it near the UART. The pong
 # comes once the UART has taken what went before it, so this is less than a PONG_TIMEOUT's worth of
 # the slowest UART: at 9600 baud, the RCPU console's rate until the OTP full-speed option is fused,
@@ -218,9 +221,9 @@ class Ymodem:
             self.pending += message.encode("utf-8") if isinstance(message, str) else message
         return self.pending.pop(0)
 
-    async def asked(self, ws):
+    async def asked(self, ws, timeout=None):
         """The receiver's next asking byte, None when it doesn't come in time."""
-        deadline = time.monotonic() + (YMODEM_TIMEOUT if self.paced else YMODEM_RAW_TIMEOUT)
+        deadline = time.monotonic() + (timeout or (YMODEM_TIMEOUT if self.paced else YMODEM_RAW_TIMEOUT))
         while (b := await self.answer(ws, deadline)) is not None:
             if b in ASKS:
                 return b
@@ -294,7 +297,7 @@ class Ymodem:
             failed = await self.exchange(ws, self.block(0, info, mode != NAK), wait=mode != ord("G"), first=True)
             if failed:
                 return f"{name}: {failed}"
-            mode = await self.asked(ws)
+            mode = await self.asked(ws, YMODEM_ASK_TIMEOUT)
             if mode is None:
                 return f"{name}: the receiver didn't ask for the data"
             crc = mode != NAK
@@ -627,6 +630,9 @@ class Link:
         if not self.wanted():
             dlog(f"{self.path}: unwant -> let go")
             self.let_go.set()
+            # send() waits for the next connection from here on: a consumer can
+            # arrive while this one closes
+            self.connected.clear()
 
     def set_state(self, state):
         self.state = state
@@ -653,7 +659,10 @@ class Link:
                         self.paced = None
                         self.probe = asyncio.create_task(pong(ws, PROBE_TIMEOUT) if self.pings
                                                          else asyncio.sleep(0, result=False))
-                        self.connected.set()
+                        if not self.let_go.is_set():
+                            # Let go while it was being made: it is closed again below, and
+                            # what waits for the link is for the one after it
+                            self.connected.set()
                         self.set_state("connected" if self.ws_path else "raw TCP")
                         if lost:
                             lost = False
@@ -1563,7 +1572,9 @@ class Wallabmctl(App):
         env = dict(os.environ, WALLABMC_PASSWORD=self.bmc.password)
         self.suspended = True
         try:
-            with self.suspend():
+            # No repaint while the terminal is lent out: nothing reads textual's queue of
+            # driver writes then, and the write that finds it full blocks the event loop for good
+            with self.suspend(), self.batch_update():
                 print(f"Firmware update of {self.bmc.host}", flush=True)
                 process = await asyncio.create_subprocess_exec(*command, env=env)
                 status = await process.wait()
@@ -1681,7 +1692,7 @@ class Wallabmctl(App):
             self.set_state(name)
             self.suspended = True
             try:
-                with self.suspend():
+                with self.suspend(), self.batch_update():  # see do_fw_update()
                     print(f"{name} of {self.bmc.host}, Enter ~ . to come back", flush=True)
                     try:
                         how = await attach(self.links[name])
