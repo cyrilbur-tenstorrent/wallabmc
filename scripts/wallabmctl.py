@@ -12,6 +12,9 @@ firmware version, reboot and update.
         then  openocd -c 'set BMC 127.0.0.1' -f ascalon-bmc.cfg
               nc 127.0.0.1 5001
 
+A BMC that serves no HTTPS, such as the P550's, is given as http://address:
+everything, the password included, then crosses the network in the clear.
+
 Up and Down select an endpoint or an action, through all the menus, and
 Enter opens the endpoint's menu, or runs the action after a confirmation.
 An endpoint's menu attaches the terminal to the console, Enter ~ . brings
@@ -56,6 +59,7 @@ import sys
 import termios
 import time
 import tty
+from urllib.parse import urlsplit
 
 import websockets
 import websockets.exceptions
@@ -371,8 +375,10 @@ def socket_owner(local, peer):
 class BMC:
     """A BMC's address and credentials, and the Redfish and websocket connections to it."""
 
-    def __init__(self, host, password, insecure):
-        self.host = host
+    def __init__(self, url, password, insecure):
+        self.plain = url.scheme == "http"  # a BMC that serves no HTTPS, such as the P550's
+        self.host = url.netloc
+        self.url = f"{url.scheme}://{url.netloc}"
         self.password = password
         self.insecure = insecure
         self.ssl = ssl.create_default_context()
@@ -381,7 +387,7 @@ class BMC:
             self.ssl.verify_mode = ssl.CERT_NONE
         auth = base64.b64encode(f"admin:{password}".encode()).decode()
         self.headers = {"Authorization": f"Basic {auth}"}
-        self.conn = None  # the kept-alive HTTPS connection, reused across Redfish requests
+        self.conn = None  # the kept-alive connection, reused across Redfish requests
         self.lock = asyncio.Lock()  # one request at a time over the one connection
 
     def _close(self):
@@ -410,7 +416,23 @@ class BMC:
         while True:
             reused = self.conn is not None and method == "GET"  # a reused connection may be stale: retry a read once
             try:
-                if self.conn is None:
+                if self.conn is None and self.plain:
+                    # A board with HTTPS alone answers port 80 with a redirect: ask each new
+                    # connection first without the password, which must not go there in the clear
+                    conn = http.client.HTTPConnection(self.host, timeout=REDFISH_TIMEOUT)
+                    try:
+                        conn.request("GET", "/redfish/v1")
+                        r = conn.getresponse()
+                        r.read()
+                        if r.status != 200:
+                            raise RuntimeError("it serves HTTPS: give its HTTPS address, not http://"
+                                               if r.getheader("Location", "").startswith("https://")
+                                               else f"no Redfish at /redfish/v1 (status {r.status})")
+                    except BaseException:
+                        conn.close()
+                        raise
+                    self.conn = conn
+                elif self.conn is None:
                     self.conn = http.client.HTTPSConnection(
                         self.host, timeout=REDFISH_TIMEOUT, context=self.ssl)
                 self.conn.request(method, path, body=data, headers=headers)
@@ -448,8 +470,8 @@ class BMC:
     def websocket(self, path):
         """The websocket connection to path, as an async context manager."""
         return websockets.connect(
-            f"wss://{self.host}{path}",
-            ssl=self.ssl,
+            f"{'ws' if self.plain else 'wss'}://{self.host}{path}",
+            ssl=None if self.plain else self.ssl,
             ping_interval=None,
             close_timeout=2,  # the BMC may not answer the close handshake
         )
@@ -1519,6 +1541,9 @@ class Wallabmctl(App):
         if not sys.stdin.isatty():
             self.notify("The firmware update needs a terminal", severity="warning")
             return
+        if self.bmc.plain and not self.reachable:  # fw-upload.py sends the password without asking first
+            self.notify("No firmware update over http:// while the BMC does not answer", severity="warning")
+            return
         # The last image is offered, so Enter uploads the next build of it
         path = await self.push_screen(
             PickFile("Firmware image to upload, the build's zephyr.signed.bin: type it, Tab completes, "
@@ -1532,7 +1557,7 @@ class Wallabmctl(App):
             return
         self.image = path
         # The password goes in the environment, not on a command line a process listing shows
-        command = [sys.executable, FW_UPLOAD, f"https://{self.bmc.host}", path]
+        command = [sys.executable, FW_UPLOAD, self.bmc.url, path]
         if self.bmc.insecure:
             command.append("-k")
         env = dict(os.environ, WALLABMC_PASSWORD=self.bmc.password)
@@ -1730,7 +1755,8 @@ class Wallabmctl(App):
 def main():
     parser = argparse.ArgumentParser(description="A terminal UI for a WallaBMC and its host")
     parser.add_argument("bmc", nargs="?", default=os.environ.get("WALLABMC", "wallabmc"),
-                        help="BMC address (default $WALLABMC or wallabmc)")
+                        help="BMC address, or http://address for a BMC that serves no HTTPS "
+                             "(default $WALLABMC or wallabmc)")
     parser.add_argument("-p", "--password", default=os.environ.get("WALLABMC_PASSWORD"),
                         help="BMC admin password (default $WALLABMC_PASSWORD, else prompted for)")
     parser.add_argument("-k", "--insecure", action="store_true",
@@ -1738,6 +1764,15 @@ def main():
     parser.add_argument("--debug", metavar="FILE",
                         help="append link lifecycle events to FILE, to diagnose connection problems")
     args = parser.parse_args()
+
+    try:
+        url = urlsplit(args.bmc if "://" in args.bmc else f"https://{args.bmc}")
+        bad = (url.scheme not in ("http", "https") or not url.hostname or url.path.strip("/")
+               or "@" in url.netloc or url.port == 0)
+    except ValueError:  # brackets that do not match, a port that is no number
+        bad = True
+    if bad:
+        parser.error("give the BMC as an address, https://address or http://address")
 
     if args.debug:
         global DEBUG
@@ -1747,7 +1782,7 @@ def main():
     if args.password is None:
         args.password = getpass.getpass("BMC password: ")
 
-    Wallabmctl(BMC(args.bmc, args.password, args.insecure)).run()
+    Wallabmctl(BMC(url, args.password, args.insecure)).run()
 
 
 if __name__ == "__main__":
